@@ -1,0 +1,1948 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAES: Keep Brinemoor at 50 Hz</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #03050a; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; outline: none; touch-action: none; user-select: none; }
+</style>
+</head>
+<body>
+<canvas id="game" tabindex="0" aria-label="CAES, a power grid balancing game"></canvas>
+<script>
+'use strict';
+/* ==========================================================================
+   CAES: Compressed Air Energy Storage
+   Keep the city of Brinemoor at 50 Hz for one week. Store surplus power as
+   compressed air in an underground salt cavern, and release it through a
+   turbine when power runs short. All graphics and sound are generated in code.
+   ========================================================================== */
+
+// ------------------------------------------------------------------ constants
+const W = 1280, H = 720, GROUND = 380;
+const DAY_LEN = 90;                 // real seconds per in-game day
+const HOUR = DAY_LEN / 24;          // real seconds per in-game hour
+const STEP = 1 / 120;               // fixed physics step
+const DLOAD = 260;                  // load self-regulation (MW per Hz)
+const BOOST_T = 3.2;                // gas boost duration (s)
+const TAU = Math.PI * 2;
+const FONT = '"Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif';
+const MONO = 'ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace';
+const TEAL = [63, 224, 208], AMBER = [255, 179, 71], RED = [255, 77, 94];
+const C = {
+  teal: '#3fe0d0', amber: '#ffb347', red: '#ff4d5e', green: '#5dff9a', greenDim: '#2a9460',
+  ink: '#eaf2ff', mute: '#8ea6c4', dim: '#5f7896', gold: '#ffd166',
+  panel: 'rgba(7,13,24,0.84)', edge: 'rgba(130,190,255,0.24)'
+};
+
+// ------------------------------------------------------------------ helpers
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const sm = t => t * t * (3 - 2 * t);
+const sstep = (a, b, x) => sm(clamp((x - a) / (b - a), 0, 1));
+const gauss = (x, m, s) => Math.exp(-((x - m) * (x - m)) / (2 * s * s));
+const rnd = (a = 0, b = 1) => a + (b - a) * Math.random();
+const pick = a => a[(Math.random() * a.length) | 0];
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const rgba = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+const fmt = n => Math.round(n).toLocaleString('en-US');
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+class Noise1D {
+  constructor(seed) { const r = mulberry32(seed); this.v = new Float32Array(512); for (let i = 0; i < 512; i++) this.v[i] = r() * 2 - 1; }
+  get(x) { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f), a = this.v[i & 511]; return a + (this.v[(i + 1) & 511] - a) * u; }
+  fbm(x) { return 0.6 * this.get(x) + 0.28 * this.get(x * 2.13 + 17.1) + 0.12 * this.get(x * 4.37 + 41.7); }
+}
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; }
+function wpick(list) { let tot = 0; for (const x of list) tot += x[1]; let r = Math.random() * tot; for (const [k, w] of list) { r -= w; if (r <= 0) return k; } return list[list.length - 1][0]; }
+function clockStr(h) { h = clamp(h, 0, 24); let hh = Math.floor(h), mm = Math.floor((h - hh) * 60); if (hh >= 24) { hh = 24; mm = 0; } return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0'); }
+function polyLen(p) { let l = 0; for (let i = 1; i < p.length; i++) l += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]); return l; }
+function polyAt(p, d) {
+  for (let i = 1; i < p.length; i++) {
+    const sl = Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]);
+    if (d <= sl) { const t = sl ? d / sl : 0; return [lerp(p[i - 1][0], p[i][0], t), lerp(p[i - 1][1], p[i][1], t)]; }
+    d -= sl;
+  }
+  return p[p.length - 1];
+}
+
+// ------------------------------------------------------------------ storage (localStorage with in-memory fallback)
+const Store = {
+  mem: {},
+  get(k, d) { try { const v = localStorage.getItem(k); if (v !== null) return JSON.parse(v); } catch (e) { /* unavailable */ } return k in this.mem ? this.mem[k] : d; },
+  set(k, v) { this.mem[k] = v; try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* ignore */ } }
+};
+
+// ------------------------------------------------------------------ audio (Web Audio, fully procedural)
+const Snd = (() => {
+  let ac = null, master = null, nb = null, L = null;
+  let muted = !!Store.get('caes_muted', false);
+  const filt = (type, f, q = 0.7) => { const b = ac.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; };
+  const gn = v => { const g = ac.createGain(); g.gain.value = v; return g; };
+  const osc = (type, f) => { const o = ac.createOscillator(); o.type = type; o.frequency.value = f; o.start(); return o; };
+  const nsrc = () => { const s = ac.createBufferSource(); s.buffer = nb; s.loop = true; s.start(0, Math.random() * 1.9); return s; };
+  const chain = (...n) => { for (let i = 0; i < n.length - 1; i++) n[i].connect(n[i + 1]); return n[n.length - 1]; };
+  function init() {
+    if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try { ac = new AC(); } catch (e) { ac = null; return; }
+    master = gn(muted ? 0 : 0.75);
+    const comp = ac.createDynamicsCompressor();
+    comp.threshold.value = -15; comp.knee.value = 12; comp.ratio.value = 5; comp.attack.value = 0.004; comp.release.value = 0.25;
+    master.connect(comp); comp.connect(ac.destination);
+    nb = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+    const ch = nb.getChannelData(0);
+    for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+    // grid hum: its pitch follows the grid frequency
+    const hum = gn(0); hum.connect(master);
+    const h1 = osc('sine', 100), h2 = osc('sine', 150), h3 = osc('sawtooth', 50);
+    chain(h1, hum); chain(h2, gn(0.35), hum); chain(h3, filt('lowpass', 240), gn(0.3), hum);
+    // compressor drone
+    const cg = gn(0); cg.connect(master);
+    const cbp = filt('bandpass', 420, 0.8); chain(nsrc(), cbp, cg);
+    const co = osc('sawtooth', 55); chain(co, filt('lowpass', 300, 1), gn(0.35), cg);
+    // turbine whine
+    const tg = gn(0); tg.connect(master);
+    const tbp = filt('bandpass', 1400, 2.2); chain(nsrc(), tbp, tg);
+    const to = osc('sine', 320); chain(to, gn(0.16), tg);
+    // wind ambience
+    const wg = gn(0); wg.connect(master);
+    const wlp = filt('lowpass', 500, 0.5); chain(nsrc(), wlp, wg);
+    // relief valve hiss
+    const vg = gn(0); vg.connect(master);
+    chain(nsrc(), filt('highpass', 2600), vg);
+    L = { hum, hO: [h1, h2, h3], cg, cbp, co, tg, tbp, to, wg, wlp, vg };
+  }
+  function set(p, v, tc) { if (isFinite(v)) p.setTargetAtTime(v, ac.currentTime, tc || 0.08); }
+  function update(st) {
+    if (!ac || !L) return;
+    const k = 1 + clamp(st.df, -1.5, 1.5) * 0.045;
+    set(L.hO[0].frequency, 100 * k, 0.04); set(L.hO[1].frequency, 150 * k, 0.04); set(L.hO[2].frequency, 50 * k, 0.04);
+    set(L.hum.gain, st.hum, 0.15);
+    set(L.cg.gain, st.comp * 0.2); set(L.cbp.frequency, 300 + st.comp * 700); set(L.co.frequency, 45 + st.comp * 40);
+    set(L.tg.gain, st.gen * 0.12 + st.boost * 0.14); set(L.tbp.frequency, 900 + st.gen * 1800 + st.boost * 700); set(L.to.frequency, 240 + st.gen * 520 + st.boost * 200);
+    set(L.wg.gain, st.wind * 0.045, 0.3); set(L.wlp.frequency, 280 + st.wind * 700, 0.3);
+    set(L.vg.gain, st.vent ? 0.08 : 0, 0.05);
+  }
+  function tone(f, dur, o = {}) {
+    if (!ac || muted) return;
+    const t0 = ac.currentTime + (o.delay || 0), att = o.att || 0.006, v = o.vol ?? 0.15;
+    const os = ac.createOscillator(); os.type = o.type || 'sine'; os.frequency.setValueAtTime(f, t0);
+    if (o.to) os.frequency.exponentialRampToValueAtTime(o.to, t0 + dur);
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(v, t0 + att); g.gain.exponentialRampToValueAtTime(0.0001, t0 + Math.max(dur, att + 0.02));
+    let n = os; if (o.lp) { const fl = filt('lowpass', o.lp); os.connect(fl); n = fl; }
+    n.connect(g); g.connect(master); os.start(t0); os.stop(t0 + dur + 0.05);
+  }
+  function hiss(dur, o = {}) {
+    if (!ac || muted) return;
+    const t0 = ac.currentTime + (o.delay || 0), att = o.att || 0.01, v = o.vol ?? 0.2;
+    const s = ac.createBufferSource(); s.buffer = nb;
+    const fl = filt(o.type || 'lowpass', o.f || 1000, o.q || 0.8);
+    if (o.to) { fl.frequency.setValueAtTime(o.f || 1000, t0); fl.frequency.exponentialRampToValueAtTime(o.to, t0 + dur); }
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(v, t0 + att); g.gain.exponentialRampToValueAtTime(0.0001, t0 + Math.max(dur, att + 0.02));
+    s.connect(fl); fl.connect(g); g.connect(master); s.start(t0, Math.random() * 1.5); s.stop(t0 + dur + 0.05);
+  }
+  function setMuted(m) { muted = m; Store.set('caes_muted', m); if (ac && master) set(master.gain, m ? 0 : 0.75, 0.05); }
+  return { init, update, tone, hiss, setMuted, get muted() { return muted; } };
+})();
+
+const fx = {
+  click() { Snd.tone(720, 0.07, { type: 'square', vol: 0.05, lp: 3000 }); Snd.tone(1080, 0.06, { type: 'square', vol: 0.035, lp: 3000, delay: 0.035 }); },
+  hover() { Snd.tone(1500, 0.025, { vol: 0.025 }); },
+  start() { [392, 523, 659, 784].forEach((f, i) => Snd.tone(f, 0.3, { type: 'triangle', vol: 0.11, delay: i * 0.07 })); Snd.hiss(0.7, { type: 'bandpass', f: 400, to: 3200, vol: 0.07, att: 0.2 }); },
+  warn() { Snd.tone(880, 0.11, { type: 'square', vol: 0.055, lp: 2400 }); Snd.tone(660, 0.15, { type: 'square', vol: 0.055, lp: 2400, delay: 0.13 }); },
+  alarm() { for (let i = 0; i < 4; i++) Snd.tone(i % 2 ? 560 : 830, 0.17, { type: 'sawtooth', vol: 0.07, lp: 1800, delay: i * 0.18 }); },
+  thud(v = 1) { Snd.tone(110, 0.5, { vol: 0.32 * v, to: 36 }); Snd.hiss(0.3, { f: 900, to: 120, vol: 0.14 * v }); },
+  gust() { Snd.hiss(1.6, { type: 'bandpass', f: 280, to: 1500, q: 1.2, vol: 0.15, att: 0.4 }); },
+  cloud() { Snd.tone(196, 1.3, { type: 'triangle', vol: 0.06, to: 130, att: 0.35 }); },
+  kettle() { for (let i = 0; i < 6; i++) Snd.tone(1150 + i * 150, 0.09, { vol: 0.035, delay: i * 0.05 }); Snd.hiss(1.1, { type: 'highpass', f: 3200, vol: 0.05, att: 0.45 }); },
+  chime(m) { const f = [523, 587, 659, 784, 880, 1047, 1175, 1319][clamp(m - 1, 0, 7)]; Snd.tone(f, 0.35, { type: 'triangle', vol: 0.1 }); Snd.tone(f * 1.5, 0.4, { type: 'triangle', vol: 0.07, delay: 0.06 }); Snd.tone(f * 2, 0.5, { vol: 0.045, delay: 0.12 }); },
+  lost() { Snd.tone(440, 0.32, { type: 'triangle', vol: 0.08, to: 196 }); },
+  nailed() { Snd.tone(784, 0.12, { type: 'triangle', vol: 0.1 }); Snd.tone(1175, 0.28, { type: 'triangle', vol: 0.09, delay: 0.08 }); },
+  held() { Snd.tone(587, 0.2, { type: 'triangle', vol: 0.07 }); },
+  boost() { Snd.hiss(2.3, { f: 180, to: 2400, vol: 0.3, att: 0.05 }); Snd.tone(55, 2.1, { type: 'sawtooth', vol: 0.16, lp: 260 }); Snd.tone(92, 0.45, { type: 'square', vol: 0.1, to: 46, lp: 800 }); },
+  empty() { Snd.tone(330, 0.12, { type: 'square', vol: 0.05, lp: 1500 }); Snd.tone(247, 0.16, { type: 'square', vol: 0.05, lp: 1500, delay: 0.14 }); },
+  districtOff() { Snd.tone(150, 0.55, { type: 'sawtooth', vol: 0.11, to: 30, lp: 700 }); Snd.hiss(0.2, { type: 'highpass', f: 2200, vol: 0.09 }); },
+  districtOn() { Snd.tone(220, 0.35, { type: 'triangle', vol: 0.07, to: 880 }); },
+  tick() { Snd.tone(1600, 0.03, { type: 'square', vol: 0.025 }); },
+  dayEnd() { [523, 659, 784, 1047].forEach((f, i) => Snd.tone(f, 0.55, { type: 'triangle', vol: 0.09, delay: i * 0.11 })); Snd.tone(1568, 0.9, { vol: 0.04, delay: 0.46 }); },
+  upgrade() { [392, 494, 587, 784, 988].forEach((f, i) => Snd.tone(f, 0.22, { type: 'square', vol: 0.04, lp: 3000, delay: i * 0.05 })); },
+  blackout() { Snd.tone(240, 2.6, { type: 'sawtooth', vol: 0.2, to: 22, lp: 900 }); Snd.hiss(2.4, { f: 1400, to: 60, vol: 0.2 }); Snd.tone(62, 1.3, { vol: 0.28, to: 24, delay: 0.1 }); },
+  victory() { [[523, 659, 784], [587, 740, 880], [659, 831, 988], [784, 988, 1175, 1568]].forEach((ch, i) => ch.forEach(f => Snd.tone(f, i === 3 ? 1.6 : 0.8, { type: 'triangle', vol: 0.06, delay: i * 0.3 }))); },
+  thunder() { Snd.hiss(2.6, { f: 420, to: 50, vol: 0.22, att: 0.03, delay: rnd(0.15, 0.7) }); },
+  firework() { Snd.hiss(0.5, { type: 'highpass', f: 1400, vol: 0.06 }); Snd.tone(rnd(280, 520), 0.35, { vol: 0.04, to: 80 }); },
+  creak() { Snd.tone(rnd(55, 85), 0.7, { type: 'sawtooth', vol: 0.05, lp: 280, to: rnd(38, 60) }); },
+  limit() { Snd.tone(190, 0.05, { type: 'square', vol: 0.035, lp: 1200 }); },
+  tip() { Snd.tone(988, 0.09, { type: 'triangle', vol: 0.05 }); Snd.tone(1319, 0.14, { type: 'triangle', vol: 0.04, delay: 0.07 }); },
+  pause() { Snd.tone(440, 0.12, { type: 'triangle', vol: 0.06, to: 330 }); },
+};
+
+// ------------------------------------------------------------------ the week
+const DAYS = [
+  { name: 'MONDAY', short: 'MON', title: 'Commissioning Day', share: 0.40, M: 700, struct: 0.75, saw: 0.35, wind: 0.6, noise: 0.7, nEv: 5, evMag: 0.8, towers: 3, special: 'tutorial',
+    blurb: 'The new CAES plant goes live, 600 metres down in the old Brinemoor salt dome. Coal Unit 3 has just been switched off for good.',
+    news: 'Tip: push the lever UP (W / ↑) when the needle falls, DOWN (S / ↓) when it rises.' },
+  { name: 'TUESDAY', short: 'TUE', title: 'Wind Farm Expansion', share: 0.52, M: 590, struct: 0.88, saw: 0.45, wind: 0.85, noise: 0.85, nEv: 6, evMag: 0.92, towers: 2, special: 'windy',
+    blurb: 'Forty new turbines join the grid overnight. Cleaner power, but the wind does whatever it wants.',
+    news: 'New hazards: turbine cut-outs, interconnector surges and sun breaks.' },
+  { name: 'WEDNESDAY', short: 'WED', title: 'Heatwave', share: 0.62, M: 510, struct: 1.0, saw: 0.5, wind: 0.8, noise: 1.0, nEv: 6, evMag: 1.0, towers: 2, special: 'heat',
+    blurb: 'Thirty-six degrees in the shade. The sun blazes at noon, then every air conditioner in town switches on.',
+    news: 'Expect a huge solar surplus at midday and a deep afternoon deficit.' },
+  { name: 'THURSDAY', short: 'THU', title: 'Storm Front', share: 0.72, M: 420, struct: 1.06, saw: 0.55, wind: 1.25, noise: 1.15, nEv: 7, evMag: 1.15, towers: 1, special: 'storm',
+    blurb: 'Gale-force winds all night. Storm power floods the grid, until the turbines shut down to protect themselves.',
+    news: 'Windy nights fill the cavern fast. Watch out for cut-outs.' },
+  { name: 'FRIDAY', short: 'FRI', title: 'Cup Final', share: 0.80, M: 360, struct: 1.12, saw: 0.6, wind: 1.05, noise: 1.2, nEv: 6, evMag: 1.2, towers: 1, special: 'final',
+    blurb: 'Brinemoor United are in the final. At half-time the entire city puts the kettle on at once.',
+    news: 'Scheduled: HALF-TIME at 19:45, FINAL WHISTLE (after penalties!) at 21:40.' },
+  { name: 'SATURDAY', short: 'SAT', title: 'Solar Eclipse', share: 0.90, M: 310, struct: 1.2, saw: 0.65, wind: 1.1, noise: 1.3, nEv: 7, evMag: 1.27, towers: 1, special: 'eclipse',
+    blurb: 'At 09:00 the moon slides across the sun. Solar output will crash, then come roaring back.',
+    news: 'Scheduled: SOLAR ECLIPSE at 09:00. A deficit first, then a surge.' },
+  { name: 'SUNDAY', short: 'SUN', title: 'Zero Coal', share: 1.00, M: 260, struct: 1.3, saw: 0.7, wind: 1.35, noise: 1.45, nEv: 9, evMag: 1.35, towers: 0, special: 'zero',
+    blurb: 'The last coal unit goes cold. Every watt in Brinemoor is wind, sun, or the air you stored.',
+    news: 'No coal means no plant trips, but almost no inertia. Frequency swings fast.' },
+];
+
+const EVT = {
+  kettle:   { name: 'KETTLE SURGE',      sign: -1, base: 170, dur: 7.0, lead: 0,   icon: 'kettle' },
+  halftime: { name: 'HALF-TIME KETTLES', sign: -1, base: 220, dur: 7.0, lead: 1,   icon: 'kettle' },
+  fulltime: { name: 'FINAL WHISTLE',     sign: -1, base: 200, dur: 7.0, lead: 1,   icon: 'kettle' },
+  cloud:    { name: 'CLOUD FRONT',       sign: -1, base: 150, dur: 7.6, lead: 0.5, icon: 'cloud' },
+  gust:     { name: 'GUST FRONT',        sign: +1, base: 155, dur: 4.8, lead: 0,   icon: 'wind' },
+  sunbreak: { name: 'SUN BREAK',         sign: +1, base: 140, dur: 6.0, lead: 0,   icon: 'sun' },
+  cutout:   { name: 'TURBINE CUT-OUT',   sign: -1, base: 220, dur: 6.0, lead: 0,   icon: 'cutout' },
+  trip:     { name: 'PLANT TRIP',        sign: -1, base: 300, dur: 6.5, lead: -1,  icon: 'trip' },
+  import:   { name: 'INTERCONNECTOR',    sign: +1, base: 160, dur: 6.5, lead: 0,   icon: 'link' },
+  eclipse:  { name: 'SOLAR ECLIPSE',     sign: -1, base: 280, dur: 18,  lead: 2,   icon: 'eclipse' },
+};
+const FLAG_KEYS = ['kettle', 'cloud', 'wind', 'sun', 'cutout', 'trip', 'link', 'eclipse'];
+
+// Event shapes over time (1 = full magnitude). Several events rebound the other way
+// afterwards, as real grids do: kettles switch off together, the sun returns hot
+// after a cloud, reserves overshoot after a trip.
+function evProfile(type, u) {
+  switch (type) {
+    case 'kettle': case 'halftime': case 'fulltime':
+      return u < 1.0 ? sm(u) : u < 3.3 ? 1 : u < 4.8 ? lerp(1, -0.35, sm((u - 3.3) / 1.5)) : u < 5.8 ? -0.35 : u < 7.0 ? -0.35 * (1 - sm((u - 5.8) / 1.2)) : 0;
+    case 'cloud':
+      return u < 1.6 ? sm(u / 1.6) : u < 3.8 ? 1 : u < 5.4 ? lerp(1, -0.3, sm((u - 3.8) / 1.6)) : u < 6.4 ? -0.3 : u < 7.6 ? -0.3 * (1 - sm((u - 6.4) / 1.2)) : 0;
+    case 'gust': return u < 0.7 ? sm(u / 0.7) : u < 3.0 ? 1 : u < 4.8 ? 1 - sm((u - 3.0) / 1.8) : 0;
+    case 'sunbreak': return u < 1.2 ? sm(u / 1.2) : u < 3.5 ? 1 : u < 6.0 ? 1 - sm((u - 3.5) / 2.5) : 0;
+    case 'cutout': return u < 0.25 ? sm(u / 0.25) : u < 3.6 ? 1 : u < 6.0 ? 1 - sm((u - 3.6) / 2.4) : 0;
+    case 'trip': return u < 0.15 ? sm(u / 0.15) : u < 3.2 ? lerp(1, 0.3, (u - 0.15) / 3.05) : u < 5.0 ? lerp(0.3, -0.15, sm((u - 3.2) / 1.8)) : u < 6.5 ? -0.15 * (1 - sm((u - 5) / 1.5)) : 0;
+    case 'import': return u < 0.4 ? sm(u / 0.4) : u < 4.0 ? 1 : u < 6.5 ? 1 - sm((u - 4) / 2.5) : 0;
+    case 'eclipse': return u < 10 ? Math.sin(Math.PI * u / 10) : u < 18 ? -0.6 * Math.sin(Math.PI * (u - 10) / 8) : 0;
+  }
+  return 0;
+}
+
+// --- daily curves ---------------------------------------------------------
+function nightness(h) { if (h < 5) return 1; if (h < 7.6) return 1 - sm((h - 5) / 2.6); if (h < 18.2) return 0; if (h < 20.8) return sm((h - 18.2) / 2.6); return 1; }
+function solarFactor(h) { return h <= 6 || h >= 20 ? 0 : Math.pow(Math.sin(Math.PI * (h - 6) / 14), 1.4); }
+function litFrac(h) {
+  if (h < 5) return 0.28; if (h < 7) return lerp(0.28, 0.62, (h - 5) / 2); if (h < 9) return lerp(0.62, 0.22, (h - 7) / 2);
+  if (h < 16) return 0.22; if (h < 19) return lerp(0.22, 0.8, (h - 16) / 3); if (h < 22.5) return 0.8; return lerp(0.8, 0.28, (h - 22.5) / 1.5);
+}
+function demandMW(h, d) {
+  let v = 1650 + 520 * gauss(h, 8.3, 1.5) + 260 * gauss(h, 13, 2.8) + 760 * gauss(h, 19.2, 1.9) - 180 * gauss(h, 3.5, 2.2);
+  if (d.special === 'heat') v += 380 * gauss(h, 15.5, 2.2);
+  if (d.special === 'final') v += 160 * gauss(h, 20.6, 1.0);
+  return v;
+}
+// Dispatch is scheduled in hourly blocks: demand keeps moving inside the hour, which
+// gives the "top of the hour" frequency jolts real grids see.
+function schedMW(h, d) {
+  const hb = Math.floor(h), fr = h - hb;
+  let disp = demandMW(hb + 0.5, d);
+  if (fr < 0.15) disp = lerp(demandMW(hb - 0.5, d), disp, sstep(-0.15, 0.15, fr));
+  else if (fr > 0.85) disp = lerp(disp, demandMW(hb + 1.5, d), sstep(0.85, 1.15, fr));
+  return disp - demandMW(h, d);
+}
+// The slow, predictable part of the imbalance: the "duck curve" (+ = surplus).
+function structMW(h, d) {
+  let r = 125 * gauss(h, 2.6, 1.6) - 128 * gauss(h, 7.4, 1.0) + 262 * gauss(h, 12.8, 1.9) - 242 * gauss(h, 19.1, 1.45) + 50 * gauss(h, 23.3, 0.9);
+  if (d.special === 'heat') r += 75 * gauss(h, 12.8, 1.9) - 130 * gauss(h, 16.3, 1.2);
+  if (d.special === 'storm') r += 80 * (gauss(h, 1.5, 1.6) + gauss(h, 22.6, 1.4));
+  if (d.special === 'final') r -= 40 * gauss(h, 20.6, 1.0);
+  return r * d.struct;
+}
+
+// --- events ----------------------------------------------------------------
+function mkEvent(type, start, d, lead0, special, mag = 1) {
+  const def = EVT[type];
+  let A = def.base * d.evMag * mag * (special ? 1 : 0.85 + Math.random() * 0.3);
+  if (!special && def.sign < 0) { const sv = structMW(start / HOUR, d); if (sv < 0) A *= 1 - 0.35 * clamp(-sv / 300, 0, 1); }
+  return { type, def, start, A: Math.round(A), sign: def.sign, dur: def.dur, lead: Math.max(1.5, lead0 + def.lead), special,
+    warned: false, fired: false, done: false, maxDev: 0, result: null, warnAt: 0, doneAt: 0 };
+}
+function tutorialEvents(up) {
+  const d = DAYS[0], lead0 = 3 + 1.5 * (up.radar || 0);
+  return [['gust', 3.2], ['kettle', 7.7], ['cloud', 11.2], ['import', 13.4], ['trip', 15.6], ['kettle', 20.3]]
+    .map(([t, hr]) => mkEvent(t, hr * HOUR, d, lead0, false, t === 'trip' ? 0.85 : 1));
+}
+function genEvents(dayIdx, up) {
+  const d = DAYS[dayIdx], lead0 = 3 + 1.5 * (up.radar || 0), list = [];
+  if (d.special === 'final') { list.push(mkEvent('halftime', 19.75 * HOUR, d, lead0, true)); list.push(mkEvent('fulltime', 21.67 * HOUR, d, lead0, true)); }
+  if (d.special === 'eclipse') list.push(mkEvent('eclipse', 9.0 * HOUR, d, lead0, true));
+  const target = list.length + d.nEv, gap = clamp(9.5 - dayIdx * 0.6, 5.5, 9.5);
+  let tries = 0;
+  while (list.length < target && tries++ < 800) {
+    const t = 8 + Math.random() * (DAY_LEN - 15);
+    if (list.some(e => e.special ? (t > e.start - gap && t < e.start + e.dur + 1) : Math.abs(e.start - t) < gap)) continue;
+    const h = t / HOUR, daylight = h > 8.5 && h < 16.5, peak = (h > 6.5 && h < 9.5) || (h > 17 && h < 23.5), w = [];
+    w.push(['kettle', peak ? 3 : 0.5]);
+    if (daylight) { w.push(['cloud', 2.4]); w.push(['sunbreak', 1.8]); }
+    w.push(['gust', d.special === 'storm' ? 3 : 2.0]);
+    w.push(['import', 1.6]);
+    w.push(['cutout', d.special === 'storm' || d.special === 'zero' ? 2.2 : 0.9]);
+    if (d.towers > 0) w.push(['trip', 1.0]);
+    list.push(mkEvent(wpick(w), t, d, lead0, false));
+  }
+  return list.sort((a, b) => a.start - b.start);
+}
+
+// ------------------------------------------------------------------ simulation
+function makePlant(up) {
+  const lv = id => up[id] || 0;
+  return {
+    maxGen: 320 + 80 * lv('turbine'), maxComp: 280 + 80 * lv('compressor'),
+    ramp: 420 * (1 + 0.5 * lv('valves')), Ecap: 6000 * Math.pow(1.35, lv('cavern')),
+    effC: lv('thermal') ? 0.95 : 0.78, droop: 220 * lv('droop'),
+    boostMax: 2 + lv('peaker'), boostMW: 260 + 40 * lv('peaker'),
+    P: 0, soc: 0.4, vent: 0, boostT: 0, boostP: 0, boosts: 2 + lv('peaker'), limited: '', fanA: 0, turbA: 0,
+  };
+}
+function createSim(dayIdx, up, opt = {}) {
+  const d = DAYS[dayIdx], seed = (Math.random() * 1e9) | 0;
+  const s = {
+    dayIdx, d, up, t: 0, h: 0, df: 0, dfdt: 0, rocof: 0, R: 0, lever: 0, botI: 0,
+    M: d.M * Math.pow(1.3, up.syncon || 0),
+    plant: makePlant(up),
+    events: dayIdx === 0 ? tutorialEvents(up) : genEvents(dayIdx, up),
+    nW: new Noise1D(seed), nD: new Noise1D(seed + 7), nC: new Noise1D(seed + 13),
+    flags: {}, notes: [],
+    eclipseCover: 0, eclipseP: 0, cloudEvX: 0, cloudCov: 0.15, windSpeed: 0.5, windMW: 0, solarMW: 0, demandMW: 0, curtail: 0,
+    stats: { good: 0, perfect: 0, vent: 0, curtail: 0, boosts: 0, events: 0, nailed: 0, held: 0, minStab: 100, shed: 0 },
+  };
+  for (const k of FLAG_KEYS) s.flags[k] = 0;
+  s.plant.soc = opt.soc ?? 0.4;
+  return s;
+}
+function stepPlant(s, dt) {
+  const pl = s.plant;
+  let target = s.lever >= 0 ? s.lever * pl.maxGen : s.lever * pl.maxComp;
+  if (pl.droop) target -= pl.droop * s.df;                  // automatic primary response (upgrade)
+  const genAvail = pl.maxGen * clamp(pl.soc / 0.04, 0, 1);  // no pressure, no power
+  pl.limited = target > genAvail + 2 ? 'empty' : '';
+  target = clamp(target, -pl.maxComp, genAvail);
+  const rr = pl.ramp * dt;
+  pl.P += clamp(target - pl.P, -rr, rr);
+  if (pl.P > genAvail) pl.P = genAvail;
+  if (pl.P > 0) pl.soc -= pl.P * dt / pl.Ecap;
+  else pl.soc -= pl.P * pl.effC * dt / pl.Ecap;
+  pl.vent = 0;
+  if (pl.soc > 1) { pl.vent = (pl.soc - 1) * pl.Ecap / (pl.effC * dt); pl.soc = 1; }
+  if (pl.soc < 0) pl.soc = 0;
+  if (pl.boostT > 0) {
+    pl.boostT -= dt;
+    const el = BOOST_T - pl.boostT;
+    pl.boostP = pl.boostMW * Math.min(1, el / 0.15) * clamp(pl.boostT / 0.8, 0, 1);
+  } else pl.boostP = 0;
+  pl.fanA += dt * (Math.max(0, -pl.P) / pl.maxComp) * 22;
+  pl.turbA += dt * ((Math.max(0, pl.P) / pl.maxGen) * 26 + pl.boostP / 30);
+}
+function stepSim(s, dt) {
+  const d = s.d, pl = s.plant, f = s.flags;
+  s.t += dt; s.h = s.t / HOUR;
+  const h = s.h;
+  for (const k of FLAG_KEYS) f[k] = 0;
+  let evR = 0; s.eclipseCover = 0;
+  for (const e of s.events) {
+    const u = s.t - e.start;
+    if (!e.warned && u >= -e.lead) { e.warned = true; e.warnAt = s.t; s.notes.push({ k: 'warn', e }); }
+    if (u < 0) continue;
+    if (!e.fired) { e.fired = true; s.notes.push({ k: 'start', e }); }
+    if (u <= e.dur) {
+      const p = evProfile(e.type, u);
+      evR += e.sign * e.A * p;
+      const key = e.def.icon; f[key] = Math.max(f[key], Math.abs(p));
+      if (e.type === 'eclipse' && u < 12) { s.eclipseP = u / 12; s.eclipseCover = sm(clamp(1 - Math.abs(u / 12 - 0.5) * 2, 0, 1)); }
+      if (e.type === 'cloud') s.cloudEvX = lerp(170, 700, u / e.dur);
+      if (Math.abs(s.df) > e.maxDev) e.maxDev = Math.abs(s.df);
+    } else if (!e.done) { e.done = true; e.doneAt = s.t; s.notes.push({ k: 'end', e }); }
+  }
+  // the visible world
+  const night = nightness(h);
+  s.cloudCov = clamp(0.12 + 0.14 * s.nC.get(s.t / 9 + 3) + 0.7 * f.cloud - 0.3 * f.sun + (d.special === 'storm' ? 0.35 * night : 0), 0, 1);
+  s.solarMW = 1300 * d.share * solarFactor(h) * (1 - 0.85 * s.cloudCov) * (1 - 0.95 * s.eclipseCover);
+  let ws = 0.42 + 0.3 * s.nW.fbm(s.t / 12 + 50) + 0.45 * f.wind;
+  if (d.special === 'storm') ws += 0.32 * night;
+  s.windSpeed = clamp(ws, 0.05, 1.25);
+  s.windMW = 1500 * d.share * Math.min(1, s.windSpeed) * (1 - f.cutout);
+  s.demandMW = demandMW(h, d) + 220 * f.kettle;
+  // the imbalance the player has to cancel (MW, + = surplus)
+  const cap = 1500 * d.share;
+  s.R = structMW(h, d) + schedMW(h, d) * d.saw
+      + cap * 0.03 * s.nW.fbm(s.t / 14 + 9)
+      + cap * 0.085 * d.wind * s.nW.fbm(s.t / 2.0)
+      - 36 * d.noise * s.nD.fbm(s.t / 1.3 + 77) - 5 * s.nD.get(s.t * 4.3)
+      + evR;
+  stepPlant(s, dt);
+  // over-frequency: renewables curtail automatically above 50.2 Hz
+  s.curtail = s.df > 0.2 ? Math.min((s.windMW + s.solarMW) * 0.9, 900 * (s.df - 0.2)) : 0;
+  const net = s.R + pl.P + pl.boostP - DLOAD * s.df - s.curtail;
+  s.dfdt = net / s.M;
+  s.df += s.dfdt * dt;
+  s.rocof += (s.dfdt - s.rocof) * (1 - Math.exp(-dt * 6));
+}
+function triggerBoost(s) {
+  const pl = s.plant;
+  if (pl.boostT > 0 || pl.boosts <= 0) return false;
+  pl.boosts--; pl.boostT = BOOST_T; s.stats.boosts++;
+  return true;
+}
+// Autopilot used on the title screen
+function botControl(s, dt) {
+  s.botI = clamp(s.botI - s.df * dt * 1.4, -1, 1);
+  const tgt = clamp(-s.df * 3.0 - s.rocof * 0.6 + s.botI, -1, 1);
+  const sp = 1.25 * dt;
+  s.lever += clamp(tgt - s.lever, -sp, sp);
+  if (s.df < -0.55) triggerBoost(s);
+}
+
+// ------------------------------------------------------------------ scene data
+const STARS = Array.from({ length: 140 }, () => ({ x: Math.random() * W, y: Math.random() * (GROUND - 70), s: Math.random() < 0.86 ? 1 : 2, p: Math.random() * TAU, f: 0.6 + Math.random() * 2.2 }));
+function cloudBlobs(n, spread) { const b = []; for (let i = 0; i < n; i++) b.push([(i - (n - 1) / 2) * spread + rnd(-6, 6), rnd(-12, 5), rnd(15, 27)]); return b; }
+const CLOUDS = Array.from({ length: 7 }, () => ({ x: rnd(-150, W + 150), y: rnd(55, 230), s: rnd(0.55, 1.25), v: rnd(5, 13), b: cloudBlobs(4 + ((Math.random() * 3) | 0), 20) }));
+const EVENT_CLOUD = cloudBlobs(7, 24);
+const TURBINES = [
+  { x: 152, h: 116, r: 40, z: 0.78, a: 0.4, w: 1 },
+  { x: 306, h: 110, r: 37, z: 0.74, a: 2.2, w: 1 },
+  { x: 72, h: 166, r: 58, z: 1, a: 1.1, w: 1 },
+  { x: 232, h: 172, r: 60, z: 1, a: 3.9, w: 1 },
+];
+const TOWERS = [{ x: 440, w: 36, h: 64 }, { x: 487, w: 40, h: 74 }, { x: 532, w: 34, h: 60 }];
+const TREES = [[22, 12], [116, 10], [198, 13], [352, 11], [849, 12], [862, 9]];
+const BUBBLES = Array.from({ length: 36 }, () => ({ x: rnd(0, W), y: rnd(0, H), r: rnd(1.5, 5), v: rnd(12, 40), f: rnd(0.5, 2), p: rnd(0, TAU), a: rnd(0.12, 0.35) }));
+const CITY = (() => {
+  const r = mulberry32(2024), B = [];
+  let x = 874;
+  while (x < 1272) {
+    const w0 = 15 + Math.floor(r() * 20), cx = x + w0 / 2, d = clamp(Math.floor((cx - 872) / 80), 0, 4);
+    const prof = [0.42, 0.72, 1.0, 0.8, 0.5][d];
+    const h = Math.min(222, Math.round(36 + r() * 60 + prof * 120 * (0.45 + r() * 0.75)));
+    const b = { x, w: Math.min(w0, 1278 - x), h, d, top: GROUND - h, roof: ['flat', 'ant', 'tank', 'step', 'flat'][(r() * 5) | 0], tone: r(), win: [] };
+    for (let wy = b.top + 6; wy < GROUND - 9; wy += 8) for (let wx = b.x + 3; wx < b.x + b.w - 4; wx += 6) b.win.push({ x: wx, y: wy, t: r() });
+    B.push(b);
+    x += b.w + (r() < 0.22 ? 3 : 0);
+  }
+  return B;
+})();
+const DIST_THR = [34, 66, 18, 50, 82];   // stability below which each district goes dark
+const CAVERNS = [
+  { x: 652, y: 600, w: 58, h: 100, seed: 11 },
+  { x: 528, y: 618, w: 46, h: 76, seed: 23 },
+  { x: 776, y: 618, w: 46, h: 76, seed: 37 },
+].map(c => ({ ...c, dots: Array.from({ length: 80 }, () => { const a = rnd(0, TAU), r = Math.sqrt(Math.random()); return { u: Math.cos(a) * r, v: Math.sin(a) * r, vx: rnd(-1, 1), vy: rnd(-1, 1) }; }) }));
+const cavCount = up => Math.min(3, 1 + (up.cavern || 0));
+const cavScale = up => ((up.cavern || 0) >= 3 ? 1.12 : 1);
+function makeCavernPath(c, sc) {
+  const r = mulberry32(c.seed), N = 36, pts = [], w = c.w * sc, h = c.h * sc;
+  for (let i = 0; i < N; i++) {
+    const a = (i / N) * TAU - Math.PI / 2, sy = Math.sin(a);
+    const rx = w * (1 + 0.14 * sy) * (1 + (r() - 0.5) * 0.14);
+    const ry = h * (1 + (r() - 0.5) * 0.06);
+    pts.push([c.x + Math.cos(a) * rx, c.y + sy * ry]);
+  }
+  const p = new Path2D(), mid = i => [(pts[i][0] + pts[(i + 1) % N][0]) / 2, (pts[i][1] + pts[(i + 1) % N][1]) / 2];
+  const m0 = mid(N - 1); p.moveTo(m0[0], m0[1]);
+  for (let i = 0; i < N; i++) { const m = mid(i); p.quadraticCurveTo(pts[i][0], pts[i][1], m[0], m[1]); }
+  p.closePath();
+  return { path: p, top: c.y - h };
+}
+function makeCracks(c, sc) {
+  const r = mulberry32(c.seed * 7 + 3), out = [];
+  for (let k = 0; k < 6; k++) {
+    const a = r() * TAU; let x = c.x + Math.cos(a) * c.w * sc * 1.02, y = c.y + Math.sin(a) * c.h * sc * 0.98;
+    const pts = [[x, y]];
+    for (let j = 0; j < 3; j++) { x += Math.cos(a) * (4 + r() * 6) + (r() - 0.5) * 6; y += Math.sin(a) * (4 + r() * 6) + (r() - 0.5) * 6; pts.push([x, y]); }
+    out.push(pts);
+  }
+  return out;
+}
+const cavGeo = {};
+function cavGeom(i, sc) { const k = i + '_' + sc; if (!cavGeo[k]) cavGeo[k] = { ...makeCavernPath(CAVERNS[i], sc), cracks: makeCracks(CAVERNS[i], sc) }; return cavGeo[k]; }
+const HILLS1 = (() => { const p = new Path2D(); p.moveTo(-40, GROUND); for (let x = -40; x <= W + 40; x += 24) p.lineTo(x, GROUND - 40 - 24 * Math.sin(x * 0.0055 + 1.3) - 10 * Math.sin(x * 0.017)); p.lineTo(W + 40, GROUND); p.closePath(); return p; })();
+const HILLS2 = (() => { const p = new Path2D(); p.moveTo(-40, GROUND); for (let x = -40; x <= W + 40; x += 24) p.lineTo(x, GROUND - 16 - 10 * Math.sin(x * 0.009 + 4) - 5 * Math.sin(x * 0.031)); p.lineTo(W + 40, GROUND); p.closePath(); return p; })();
+const WIRE = [[746, 318], [775, 306], [825, 306], [872, 320]];
+function wirePt(t) {
+  const i = Math.min(2, Math.floor(t)), u = t - i, a = WIRE[i], b = WIRE[i + 1];
+  const cx = (a[0] + b[0]) / 2, cy = (a[1] + b[1]) / 2 + 8;
+  return [(1 - u) * (1 - u) * a[0] + 2 * (1 - u) * u * cx + u * u * b[0], (1 - u) * (1 - u) * a[1] + 2 * (1 - u) * u * cy + u * u * b[1]];
+}
+const LEV = { x: 1006, top: 490, bot: 678 }; LEV.mid = (LEV.top + LEV.bot) / 2;
+const SKY = [
+  [0, [7, 11, 26], [18, 27, 51]], [4.8, [9, 14, 34], [26, 30, 58]], [6.0, [38, 48, 104], [226, 130, 92]],
+  [7.3, [72, 128, 196], [243, 196, 141]], [9.0, [62, 141, 214], [170, 212, 240]], [16.5, [58, 132, 208], [178, 218, 242]],
+  [18.6, [58, 92, 166], [240, 160, 96]], [19.8, [36, 31, 82], [196, 88, 122]], [21.0, [11, 16, 36], [29, 35, 66]], [24.01, [7, 11, 26], [18, 27, 51]],
+];
+function skyAt(h) {
+  h = clamp(h, 0, 24);
+  for (let i = 0; i < SKY.length - 1; i++) {
+    const a = SKY[i], b = SKY[i + 1];
+    if (h >= a[0] && h <= b[0]) { const t = sm((h - a[0]) / (b[0] - a[0])); return [mix(a[1], b[1], t), mix(a[2], b[2], t)]; }
+  }
+  return [SKY[0][1], SKY[0][2]];
+}
+
+// ------------------------------------------------------------------ canvas & caches
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+let RS = 1, underCache = null, vignCache = null;
+function layer(w, h) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * RS)); c.height = Math.max(1, Math.round(h * RS));
+  const x = c.getContext('2d'); x.setTransform(RS, 0, 0, RS, 0, 0);
+  return [c, x];
+}
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  const cw = Math.max(320, Math.floor(W * s)), ch = Math.max(180, Math.floor(H * s));
+  cv.style.width = cw + 'px'; cv.style.height = ch + 'px';
+  RS = Math.min(1920, Math.round(cw * dpr)) / W;
+  cv.width = Math.round(W * RS); cv.height = Math.round(H * RS);
+  underCache = buildUnder(); vignCache = buildVignette();
+}
+function buildVignette() {
+  const [c, x] = layer(W, H);
+  const g = x.createRadialGradient(W / 2, H / 2, H * 0.38, W / 2, H / 2, H * 0.98);
+  g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,0.5)');
+  x.fillStyle = g; x.fillRect(0, 0, W, H);
+  return c;
+}
+function buildUnder() {
+  const [c, x] = layer(W, H - GROUND + 30);
+  x.translate(0, -GROUND);
+  let g = x.createLinearGradient(0, GROUND, 0, H);
+  g.addColorStop(0, '#3b2b20'); g.addColorStop(0.1, '#2d221b'); g.addColorStop(1, '#151214');
+  x.fillStyle = g; x.fillRect(0, GROUND, W, H - GROUND + 30);
+  const r = mulberry32(99);
+  const cols = ['#342820', '#2b231e', '#312820', '#261f1c', '#2c2420', '#211b19', '#27211f', '#1d1819', '#221c1c'];
+  let y = GROUND + 26;
+  for (let i = 0; i < cols.length; i++) {
+    x.fillStyle = cols[i]; x.beginPath(); x.moveTo(-10, y);
+    for (let px = -10; px <= W + 40; px += 40) x.lineTo(px, y + Math.sin(px * 0.005 + i * 1.9) * 7 + (r() - 0.5) * 5);
+    x.lineTo(W + 40, H + 40); x.lineTo(-10, H + 40); x.closePath(); x.fill();
+    y += 26 + r() * 22;
+  }
+  for (let i = 0; i < 700; i++) { x.fillStyle = `rgba(255,228,196,${0.015 + r() * 0.05})`; x.fillRect(r() * W, GROUND + 14 + r() * (H - GROUND), 1 + r() * 2.5, 1 + r() * 1.5); }
+  // salt dome
+  const dome = new Path2D();
+  dome.moveTo(320, H + 30); dome.bezierCurveTo(372, 560, 440, 438, 652, 434); dome.bezierCurveTo(864, 438, 932, 560, 984, H + 30); dome.closePath();
+  g = x.createLinearGradient(0, 434, 0, H);
+  g.addColorStop(0, '#6c5c67'); g.addColorStop(0.5, '#54474f'); g.addColorStop(1, '#3a3139');
+  x.fillStyle = g; x.fill(dome);
+  x.save(); x.clip(dome);
+  for (let i = 0; i < 28; i++) {
+    x.strokeStyle = `rgba(255,225,240,${0.03 + r() * 0.05})`; x.lineWidth = 1 + r() * 2; x.beginPath();
+    const yy = 438 + i * 11 + r() * 6;
+    for (let px = 300; px <= 1000; px += 25) { const py = yy + Math.sin(px * 0.012 + i) * 3 + (px - 652) * (px - 652) * 0.00022; if (px === 300) x.moveTo(px, py); else x.lineTo(px, py); }
+    x.stroke();
+  }
+  for (let i = 0; i < 520; i++) { x.fillStyle = `rgba(255,236,246,${0.04 + r() * 0.12})`; const s = r() < 0.9 ? 1 : 2; x.fillRect(330 + r() * 640, 436 + r() * 300, s, s); }
+  x.restore();
+  x.strokeStyle = 'rgba(255,220,240,0.22)'; x.lineWidth = 2; x.stroke(dome);
+  x.font = `600 11px ${FONT}`; x.fillStyle = 'rgba(235,215,230,0.42)'; x.textAlign = 'left';
+  x.fillText('S A L T   D O M E', 408, 552);
+  x.font = `500 10px ${MONO}`; x.fillStyle = 'rgba(220,200,180,0.35)'; x.textAlign = 'right';
+  [[452, '−150 m'], [522, '−300 m'], [592, '−450 m'], [662, '−600 m']].forEach(([yy, s]) => { x.fillText(s, 946, yy + 3); x.fillRect(950, yy, 6, 1); });
+  return c;
+}
+
+// ------------------------------------------------------------------ particles & popups
+const PARTS = [];
+function addP(o) { if (PARTS.length > 1100) PARTS.splice(0, 100); PARTS.push(o); }
+function puff(x, y, o = {}) { const life = o.life ?? 2.5; addP({ k: 'puff', x, y, vx: o.vx ?? rnd(-4, 4), vy: o.vy ?? rnd(-22, -12), r: o.r ?? 4, gr: o.gr ?? 7, life, max: life, c: o.c || [255, 255, 255], a: o.a ?? 0.3, drag: o.drag ?? 0.3, g: o.g ?? 0, L: o.L ?? 1 }); }
+function spark(x, y, c, o = {}) { const life = o.life ?? rnd(0.4, 0.9); addP({ k: 'spark', x, y, vx: o.vx ?? rnd(-140, 140), vy: o.vy ?? rnd(-180, -30), r: o.r ?? rnd(1.2, 2.4), gr: 0, life, max: life, c, a: 1, drag: o.drag ?? 0.6, g: o.g ?? 320, L: o.L ?? 1 }); }
+function streak(x, y, o) { addP({ k: 'streak', x, y, vx: o.vx, vy: 0, r: 1, gr: 0, life: o.life, max: o.life, c: [230, 240, 255], a: o.a, drag: 0, g: 0, len: o.len, L: 1 }); }
+function rainDrop(x, y) { addP({ k: 'rain', x, y, vx: -70, vy: 640, r: 1, gr: 0, life: 0.9, max: 0.9, c: [170, 190, 230], a: 0.35, drag: 0, g: 0, L: 1 }); }
+function firework(x, y) {
+  const c = pick([[255, 209, 102], [63, 224, 208], [255, 120, 160], [140, 200, 255], [190, 255, 140]]);
+  for (let i = 0; i < 52; i++) { const a = rnd(0, TAU), v = rnd(50, 200), life = rnd(0.9, 1.7); addP({ k: 'spark', x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, r: 2, gr: 0, life, max: life, c, a: 1, drag: 1.3, g: 80, L: 1 }); }
+  fx.firework();
+}
+function updateParticles(dt) {
+  let j = 0;
+  for (let i = 0; i < PARTS.length; i++) {
+    const p = PARTS[i];
+    p.life -= dt;
+    if (p.life <= 0 || (p.k === 'rain' && p.y > GROUND)) continue;
+    const dr = Math.max(0, 1 - p.drag * dt);
+    p.vx *= dr; p.vy *= dr; p.vy += p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.r += p.gr * dt;
+    PARTS[j++] = p;
+  }
+  PARTS.length = j;
+}
+function drawParticles(layerId) {
+  for (const p of PARTS) {
+    if (p.L !== layerId) continue;
+    const t = p.life / p.max;
+    if (p.k === 'puff') { ctx.fillStyle = rgba(p.c, p.a * t); ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, TAU); ctx.fill(); }
+    else if (p.k === 'spark') { ctx.fillStyle = rgba(p.c, Math.min(1, t * 1.6)); ctx.fillRect(p.x - p.r / 2, p.y - p.r / 2, p.r, p.r); }
+    else if (p.k === 'streak') { ctx.strokeStyle = rgba(p.c, p.a * Math.sin(t * Math.PI)); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.len, p.y); ctx.stroke(); }
+    else if (p.k === 'rain') { ctx.strokeStyle = rgba(p.c, p.a); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + p.vx * 0.016, p.y - p.vy * 0.022); ctx.stroke(); }
+  }
+}
+const POPS = [];
+function popup(text, x, y, col, size = 16) { POPS.push({ text, x: clamp(x, 100, W - 100), y, col, size, t: 0, life: 1.8 }); }
+function drawPops() {
+  for (const p of POPS) {
+    const k = p.t / p.life, a = (k < 0.12 ? k / 0.12 : 1) * (1 - sstep(0.62, 1, k));
+    const y = p.y - 42 * sm(Math.min(1, k * 1.4)), sc = 1 + 0.35 * Math.max(0, 1 - k * 7);
+    ctx.save(); ctx.globalAlpha = a; ctx.translate(p.x, y); ctx.scale(sc, sc);
+    txt(p.text, 0, 0, p.size, p.col, { a: 'center', w: 900, stroke: 'rgba(0,0,0,0.75)', sw: 4 });
+    ctx.restore();
+  }
+}
+function lightning() {
+  const x0 = rnd(80, 1200), pts = [[x0, -10]];
+  let x = x0, y = -10;
+  while (y < GROUND - 90) { y += rnd(18, 34); x += rnd(-24, 24); pts.push([x, y]); }
+  G.bolt = { t: 0.22, pts }; flash('#d8e4ff', 0.28); fx.thunder();
+}
+
+// ------------------------------------------------------------------ drawing helpers
+function roundRect(x, y, w, h, r) {
+  r = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function panel(x, y, w, h, o = {}) {
+  roundRect(x, y, w, h, o.r ?? 10);
+  ctx.fillStyle = o.fill || C.panel; ctx.fill();
+  ctx.strokeStyle = o.edge || C.edge; ctx.lineWidth = o.lw || 1; ctx.stroke();
+}
+function font(size, w = 600, mono = false) { ctx.font = `${w} ${size}px ${mono ? MONO : FONT}`; }
+function txt(s, x, y, size, col, o = {}) {
+  font(size, o.w || 600, o.mono);
+  ctx.textAlign = o.a || 'left'; ctx.textBaseline = o.b || 'alphabetic';
+  if (o.stroke) { ctx.lineJoin = 'round'; ctx.strokeStyle = o.stroke; ctx.lineWidth = o.sw || 4; }
+  ctx.fillStyle = col;
+  if (o.ls) {
+    const chars = [...s], ws = chars.map(ch => ctx.measureText(ch).width);
+    const tot = ws.reduce((a, b) => a + b, 0) + o.ls * (chars.length - 1);
+    let cx = ctx.textAlign === 'center' ? x - tot / 2 : ctx.textAlign === 'right' ? x - tot : x;
+    ctx.textAlign = 'left';
+    for (let i = 0; i < chars.length; i++) { if (o.stroke) ctx.strokeText(chars[i], cx, y); ctx.fillText(chars[i], cx, y); cx += ws[i] + o.ls; }
+    return tot;
+  }
+  if (o.stroke) ctx.strokeText(s, x, y);
+  ctx.fillText(s, x, y);
+  return ctx.measureText(s).width;
+}
+function wrap(s, maxW, size, w = 500) {
+  font(size, w);
+  const words = s.split(' '), lines = []; let line = '';
+  for (const wd of words) { const t = line ? line + ' ' + wd : wd; if (ctx.measureText(t).width > maxW && line) { lines.push(line); line = wd; } else line = t; }
+  if (line) lines.push(line);
+  return lines;
+}
+function bar(x, y, w, h, f, col, bg = 'rgba(255,255,255,0.08)') {
+  roundRect(x, y, w, h, h / 2); ctx.fillStyle = bg; ctx.fill();
+  if (f > 0.002) { roundRect(x, y, Math.max(h, w * clamp(f, 0, 1)), h, h / 2); ctx.fillStyle = col; ctx.fill(); }
+}
+function circ(x, y, r) { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, TAU); }
+function button(id, label, x, y, w, h, o = {}) {
+  const hov = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;
+  UI.btns.push({ id, x, y, w, h });
+  if (hov) UI.hoverNow = id;
+  roundRect(x, y, w, h, 9);
+  ctx.fillStyle = hov ? (o.primary ? 'rgba(63,224,208,0.34)' : 'rgba(63,224,208,0.18)') : (o.primary ? 'rgba(18,64,68,0.9)' : 'rgba(10,20,34,0.88)');
+  ctx.fill();
+  ctx.lineWidth = hov ? 2 : 1; ctx.strokeStyle = hov || o.primary ? C.teal : 'rgba(130,190,255,0.35)'; ctx.stroke();
+  txt(label, x + w / 2, y + h / 2 + 1, o.size || 15, hov ? '#ffffff' : C.ink, { a: 'center', b: 'middle', w: 800, ls: 1 });
+  if (o.key) txt(o.key, x + w - 12, y + h / 2 + 1, 10, hov ? C.teal : C.mute, { a: 'right', b: 'middle', mono: true, w: 700 });
+}
+function drawIcon(name, x, y, s, col) {
+  ctx.save(); ctx.translate(x - s / 2, y - s / 2); ctx.scale(s / 32, s / 32);
+  ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 2.6; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath();
+  switch (name) {
+    case 'kettle':
+      ctx.moveTo(7, 27); ctx.lineTo(25, 27); ctx.lineTo(22, 13); ctx.lineTo(10, 13); ctx.closePath();
+      ctx.moveTo(22.5, 17); ctx.lineTo(29, 12);
+      ctx.moveTo(11, 13); ctx.quadraticCurveTo(16, 6, 21, 13);
+      ctx.moveTo(13, 6); ctx.quadraticCurveTo(11, 3.5, 13, 1); ctx.moveTo(19, 6); ctx.quadraticCurveTo(17, 3.5, 19, 1);
+      ctx.stroke(); break;
+    case 'cloud':
+      ctx.moveTo(9, 24); ctx.arc(9, 19, 5, Math.PI / 2, Math.PI * 1.5); ctx.arc(16, 13, 7.5, Math.PI * 1.05, Math.PI * 1.95); ctx.arc(24, 19, 5, -Math.PI / 2, Math.PI / 2); ctx.closePath(); ctx.stroke(); break;
+    case 'wind':
+      ctx.moveTo(3, 11); ctx.lineTo(19, 11); ctx.arc(19, 7, 4, Math.PI / 2, -Math.PI * 0.75, true);
+      ctx.moveTo(3, 17); ctx.lineTo(25, 17); ctx.arc(25, 21, 4, -Math.PI / 2, Math.PI * 0.75, false);
+      ctx.moveTo(3, 23); ctx.lineTo(14, 23); ctx.stroke(); break;
+    case 'sun':
+      ctx.arc(16, 16, 6, 0, TAU);
+      for (let i = 0; i < 8; i++) { const a = i * TAU / 8; ctx.moveTo(16 + Math.cos(a) * 10, 16 + Math.sin(a) * 10); ctx.lineTo(16 + Math.cos(a) * 14, 16 + Math.sin(a) * 14); }
+      ctx.stroke(); break;
+    case 'cutout':
+      ctx.moveTo(13, 30); ctx.lineTo(13, 13);
+      for (let i = 0; i < 3; i++) { const a = -Math.PI / 2 + i * TAU / 3; ctx.moveTo(13, 12); ctx.lineTo(13 + Math.cos(a) * 11, 12 + Math.sin(a) * 11); }
+      ctx.moveTo(22, 20); ctx.lineTo(30, 28); ctx.moveTo(30, 20); ctx.lineTo(22, 28); ctx.stroke(); break;
+    case 'trip':
+      ctx.moveTo(18, 2); ctx.lineTo(7, 18); ctx.lineTo(15, 18); ctx.lineTo(12, 30); ctx.lineTo(25, 12); ctx.lineTo(17, 12); ctx.closePath(); ctx.fill(); break;
+    case 'link':
+      ctx.moveTo(3, 11); ctx.lineTo(26, 11); ctx.moveTo(20, 5); ctx.lineTo(26, 11); ctx.lineTo(20, 17);
+      ctx.moveTo(29, 22); ctx.lineTo(6, 22); ctx.moveTo(12, 16); ctx.lineTo(6, 22); ctx.lineTo(12, 28); ctx.stroke(); break;
+    case 'eclipse':
+      ctx.arc(16, 16, 11, 0, TAU); ctx.stroke(); ctx.beginPath(); ctx.arc(20, 14, 9, 0, TAU); ctx.fill(); break;
+    case 'cavern':
+      ctx.moveTo(16, 1); ctx.lineTo(16, 7); ctx.moveTo(25, 18); ctx.ellipse(16, 18, 9, 11, 0, 0, TAU); ctx.stroke(); ctx.beginPath();
+      for (const [a, b] of [[13, 15], [19, 18], [15, 22], [18, 12], [12, 20], [20, 23]]) circ(a, b, 1.3); ctx.fill(); break;
+    case 'turbine':
+      ctx.arc(16, 16, 12, 0, TAU);
+      for (let i = 0; i < 6; i++) { const a = i * TAU / 6; ctx.moveTo(16, 16); ctx.lineTo(16 + Math.cos(a) * 10, 16 + Math.sin(a) * 10); }
+      ctx.stroke(); break;
+    case 'fan':
+      ctx.arc(16, 16, 12, 0, TAU);
+      for (let i = 0; i < 3; i++) { const a = i * TAU / 3; ctx.moveTo(16, 16); ctx.quadraticCurveTo(16 + Math.cos(a + 0.9) * 10, 16 + Math.sin(a + 0.9) * 10, 16 + Math.cos(a) * 10, 16 + Math.sin(a) * 10); }
+      ctx.stroke(); break;
+    case 'valve':
+      ctx.arc(16, 20, 8, 0, TAU); ctx.moveTo(16, 12); ctx.lineTo(16, 4); ctx.moveTo(9, 4); ctx.lineTo(23, 4);
+      ctx.moveTo(1, 20); ctx.lineTo(8, 20); ctx.moveTo(24, 20); ctx.lineTo(31, 20); ctx.stroke(); break;
+    case 'heat':
+      ctx.moveTo(13, 21); ctx.lineTo(13, 6); ctx.arc(16, 6, 3, Math.PI, 0); ctx.lineTo(19, 21); ctx.stroke();
+      ctx.beginPath(); ctx.arc(16, 25, 5, 0, TAU); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(25, 8); ctx.quadraticCurveTo(28, 11, 25, 14); ctx.quadraticCurveTo(22, 17, 25, 20); ctx.stroke(); break;
+    case 'radar':
+      ctx.arc(16, 25, 3, 0, TAU); ctx.fill(); ctx.beginPath();
+      ctx.arc(16, 25, 10, -Math.PI * 0.8, -Math.PI * 0.2);
+      ctx.moveTo(16 + Math.cos(-Math.PI * 0.85) * 18, 25 + Math.sin(-Math.PI * 0.85) * 18); ctx.arc(16, 25, 18, -Math.PI * 0.85, -Math.PI * 0.15); ctx.stroke(); break;
+    case 'flame':
+      ctx.moveTo(16, 2); ctx.bezierCurveTo(26, 12, 26, 20, 23, 25); ctx.bezierCurveTo(20, 31, 12, 31, 9, 25);
+      ctx.bezierCurveTo(6, 19, 10, 13, 12, 10); ctx.bezierCurveTo(13, 15, 15, 16, 16, 16); ctx.bezierCurveTo(16, 11, 14, 7, 16, 2); ctx.closePath(); ctx.fill(); break;
+    case 'shield':
+      ctx.moveTo(16, 3); ctx.lineTo(27, 7); ctx.lineTo(26, 17); ctx.quadraticCurveTo(24, 26, 16, 30); ctx.quadraticCurveTo(8, 26, 6, 17); ctx.lineTo(5, 7); ctx.closePath();
+      ctx.moveTo(11, 16); ctx.lineTo(15, 20); ctx.lineTo(22, 12); ctx.stroke(); break;
+    case 'flywheel':
+      ctx.arc(16, 16, 11, 0, TAU); ctx.moveTo(21, 16); ctx.arc(16, 16, 5, 0, TAU); ctx.stroke();
+      ctx.beginPath(); ctx.arc(16, 16, 15, -0.7, 0.3); ctx.stroke(); ctx.beginPath(); ctx.arc(16, 16, 15, Math.PI - 0.7, Math.PI + 0.3); ctx.stroke(); break;
+    case 'auto':
+      ctx.moveTo(4, 16); for (let i = 0; i <= 24; i++) ctx.lineTo(4 + i, 16 - Math.sin(i / 24 * TAU * 1.5) * 8 * (1 - i / 28));
+      ctx.moveTo(4, 28); ctx.lineTo(28, 28); ctx.stroke(); break;
+    case 'dial':
+      ctx.arc(16, 22, 13, Math.PI * 1.1, Math.PI * 1.9); ctx.moveTo(16, 22); ctx.lineTo(22, 11); ctx.stroke();
+      ctx.beginPath(); ctx.arc(16, 22, 2.5, 0, TAU); ctx.fill(); break;
+    case 'lever':
+      ctx.moveTo(16, 3); ctx.lineTo(16, 29); ctx.stroke(); ctx.beginPath(); roundRectPath(9, 9, 14, 7, 2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(4, 6); ctx.lineTo(4, 12); ctx.moveTo(2, 8); ctx.lineTo(4, 6); ctx.lineTo(6, 8);
+      ctx.moveTo(28, 20); ctx.lineTo(28, 26); ctx.moveTo(26, 24); ctx.lineTo(28, 26); ctx.lineTo(30, 24); ctx.stroke(); break;
+  }
+  ctx.restore();
+}
+function roundRectPath(x, y, w, h, r) { ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+
+// ------------------------------------------------------------------ world drawing
+function drawWorld(s) {
+  const h = s.h, night = nightness(h);
+  let [top, bot] = skyAt(h);
+  const dead = G.state === 'blackout' || G.state === 'gameover';
+  const gloom = Math.max(s.eclipseCover * 0.6, s.d.special === 'storm' ? 0.15 + 0.25 * night : 0, dead ? 0.3 : 0);
+  top = mix(top, [3, 5, 12], gloom); bot = mix(bot, [12, 14, 24], gloom * 0.85);
+  const g = ctx.createLinearGradient(0, 0, 0, GROUND);
+  g.addColorStop(0, rgba(top)); g.addColorStop(1, rgba(bot));
+  ctx.fillStyle = g; ctx.fillRect(-30, -30, W + 60, GROUND + 32);
+  const starA = Math.max(night, s.eclipseCover * 0.9) * (s.d.special === 'storm' ? 0.35 : 1);
+  if (starA > 0.02) drawStars(starA);
+  drawSunMoon(s, h, night, top, bot);
+  drawClouds(s, night);
+  if (G.bolt) drawBolt();
+  drawHills(night, bot);
+  drawTowers(s, night, bot);
+  drawParticles(0);
+  for (const t of TURBINES) drawTurbine(t, s, night, bot);
+  drawSolar(s, night);
+  drawTrees(night);
+  drawPlant(s, night);
+  drawGrid(s, night);
+  drawCity(s, night);
+  drawParticles(1);
+  drawUnderground(s, night);
+  drawParticles(2);
+}
+function drawStars(a) {
+  for (const st of STARS) {
+    const tw = 0.45 + 0.55 * Math.abs(Math.sin(G.time * st.f + st.p));
+    ctx.fillStyle = `rgba(235,240,255,${a * tw * 0.9})`;
+    ctx.fillRect(st.x, st.y, st.s, st.s);
+  }
+}
+function drawSunMoon(s, h, night, top, bot) {
+  if (h > 5.2 && h < 20.8) {
+    const k = (h - 5.2) / 15.6, x = lerp(30, W - 30, k), y = GROUND - 10 - Math.sin(Math.PI * k) * 150;
+    const glowA = 0.5 * (1 - s.cloudCov * 0.6) * (1 - s.eclipseCover * 0.85);
+    const gr = ctx.createRadialGradient(x, y, 4, x, y, 95);
+    gr.addColorStop(0, `rgba(255,236,170,${glowA})`); gr.addColorStop(1, 'rgba(255,200,120,0)');
+    ctx.fillStyle = gr; ctx.fillRect(x - 95, y - 95, 190, 190);
+    ctx.fillStyle = h < 7.4 || h > 18.3 ? '#ffc078' : '#fff3c4';
+    ctx.beginPath(); ctx.arc(x, y, 17, 0, TAU); ctx.fill();
+    if (s.eclipseCover > 0.005 || (s.eclipseP > 0 && s.eclipseP < 1 && s.flags.eclipse > 0)) {
+      const off = (s.eclipseP - 0.5) * 72;
+      ctx.fillStyle = '#0b0f1c'; ctx.beginPath(); ctx.arc(x + off, y - off * 0.15, 17.5, 0, TAU); ctx.fill();
+      if (s.eclipseCover > 0.8) { ctx.strokeStyle = `rgba(255,250,235,${(s.eclipseCover - 0.8) * 4})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 20, 0, TAU); ctx.stroke(); }
+    }
+  }
+  const nh = h >= 19 ? h - 19 : h + 5;
+  if (nh < 12 && night > 0.05) {
+    const k = nh / 12, x = lerp(60, W - 60, k), y = GROUND - 30 - Math.sin(Math.PI * k) * 170;
+    ctx.save(); ctx.globalAlpha = Math.min(1, night * 1.4);
+    const gr = ctx.createRadialGradient(x, y, 4, x, y, 60);
+    gr.addColorStop(0, 'rgba(200,215,255,0.25)'); gr.addColorStop(1, 'rgba(200,215,255,0)');
+    ctx.fillStyle = gr; ctx.fillRect(x - 60, y - 60, 120, 120);
+    ctx.fillStyle = '#e8ecff'; ctx.beginPath(); ctx.arc(x, y, 13, 0, TAU); ctx.fill();
+    ctx.fillStyle = rgba(mix(top, bot, clamp(y / GROUND, 0, 1))); ctx.beginPath(); ctx.arc(x + 6, y - 4, 12, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+}
+function drawClouds(s, night) {
+  const base = mix(mix([250, 252, 255], [150, 160, 185], s.cloudCov * 0.8), [40, 48, 70], night);
+  ctx.fillStyle = rgba(base, 0.16 + 0.55 * s.cloudCov);
+  for (const c of CLOUDS) { ctx.beginPath(); for (const [bx, by, br] of c.b) circ(c.x + bx * c.s, c.y + by * c.s, br * c.s); ctx.fill(); }
+  const cf = s.flags.cloud;
+  if (cf > 0.01) {
+    ctx.fillStyle = rgba(mix([96, 104, 122], [30, 34, 48], night), 0.88 * Math.min(1, cf * 1.3));
+    const k = 1.5; ctx.beginPath();
+    for (const [bx, by, br] of EVENT_CLOUD) circ(s.cloudEvX + bx * k, 240 + by * k, br * k);
+    ctx.fill();
+  }
+}
+function drawBolt() {
+  ctx.strokeStyle = `rgba(230,240,255,${clamp(G.bolt.t / 0.22, 0, 1)})`; ctx.lineWidth = 2.5;
+  ctx.beginPath(); G.bolt.pts.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]))); ctx.stroke();
+}
+function drawHills(night, bot) {
+  ctx.fillStyle = rgba(mix(mix(bot, [70, 92, 112], 0.4), [14, 18, 30], night * 0.6)); ctx.fill(HILLS1);
+  ctx.fillStyle = rgba(mix(mix(bot, [58, 86, 66], 0.6), [12, 16, 24], night * 0.75)); ctx.fill(HILLS2);
+}
+function towerPath(x, base, w, h) {
+  const p = new Path2D(), bw = w / 2, tw = w * 0.36, ww = w * 0.3;
+  p.moveTo(x - bw, base); p.quadraticCurveTo(x - ww * 0.9, base - h * 0.55, x - tw, base - h);
+  p.lineTo(x + tw, base - h); p.quadraticCurveTo(x + ww * 0.9, base - h * 0.55, x + bw, base); p.closePath();
+  return p;
+}
+function drawTowers(s, night, bot) {
+  const col = mix(mix([150, 158, 172], bot, 0.35), [30, 36, 52], night * 0.8), act = s.d.towers;
+  TOWERS.forEach((t, i) => {
+    ctx.fillStyle = rgba(i < act ? col : mix(col, [70, 66, 66], 0.35));
+    ctx.fill(towerPath(t.x, GROUND - 4, t.w, t.h));
+    if (i === act - 1 && s.flags.trip > 0.02 && Math.sin(G.time * 14) > 0) { ctx.fillStyle = '#ff3344'; ctx.beginPath(); ctx.arc(t.x, GROUND - 8 - t.h, 3, 0, TAU); ctx.fill(); }
+  });
+}
+function drawTurbine(t, s, night, bot) {
+  const z = t.z, hx = t.x, hy = GROUND - t.h;
+  let col = mix([236, 241, 247], [62, 72, 96], night);
+  if (z < 1) col = mix(col, bot, 0.32);
+  ctx.fillStyle = rgba(col);
+  ctx.beginPath(); ctx.moveTo(hx - 3.4 * z, GROUND); ctx.lineTo(hx - 1.4 * z, hy); ctx.lineTo(hx + 1.4 * z, hy); ctx.lineTo(hx + 3.4 * z, GROUND); ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  for (let k = 0; k < 3; k++) {
+    const a = t.a + k * TAU / 3, ca = Math.cos(a), sa = Math.sin(a), L = t.r, wr = 3.4 * z;
+    ctx.moveTo(hx - sa * wr * 0.5, hy + ca * wr * 0.5);
+    ctx.quadraticCurveTo(hx + ca * L * 0.3 - sa * wr * 1.3, hy + sa * L * 0.3 + ca * wr * 1.3, hx + ca * L, hy + sa * L);
+    ctx.lineTo(hx + sa * wr * 0.5, hy - ca * wr * 0.5); ctx.closePath();
+  }
+  ctx.fill();
+  ctx.fillRect(hx - 6 * z, hy - 3.2 * z, 12 * z, 6.4 * z);
+  ctx.fillStyle = rgba(mix(col, [255, 255, 255], 0.25)); ctx.beginPath(); ctx.arc(hx, hy, 3.2 * z, 0, TAU); ctx.fill();
+  const stopped = s.flags.cutout > 0.3;
+  if ((night > 0.3 && Math.sin(G.time * 3 + t.x) > 0.3) || (stopped && Math.sin(G.time * 9) > 0)) { ctx.fillStyle = '#ff3344'; ctx.beginPath(); ctx.arc(hx, hy - 4 * z, 1.9, 0, TAU); ctx.fill(); }
+}
+function drawSolar(s, night) {
+  const sun = solarFactor(s.h) * (1 - 0.85 * s.cloudCov) * (1 - s.eclipseCover);
+  const base = mix([30, 54, 100], [12, 18, 34], night);
+  for (let r = 0; r < 3; r++) {
+    const y = 346 + r * 10, x0 = 372 + r * 6, x1 = 538 - r * 2;
+    ctx.fillStyle = rgba(mix([40, 44, 50], [14, 16, 20], night));
+    for (let x = x0; x + 24 <= x1; x += 24) ctx.fillRect(x + 11, y + 6, 2, 5 + r);
+    ctx.beginPath();
+    for (let x = x0; x + 24 <= x1; x += 24) { ctx.moveTo(x, y + 7); ctx.lineTo(x + 21, y + 7); ctx.lineTo(x + 24, y); ctx.lineTo(x + 3, y); ctx.closePath(); }
+    ctx.fillStyle = rgba(base); ctx.fill();
+    if (sun > 0.02) { ctx.fillStyle = `rgba(150,205,255,${0.5 * sun})`; ctx.fill(); }
+    ctx.strokeStyle = 'rgba(190,215,255,0.18)'; ctx.lineWidth = 0.6; ctx.stroke();
+  }
+}
+function drawTrees(night) {
+  const c = mix([52, 96, 60], [14, 26, 22], night), tr = mix([84, 62, 44], [24, 20, 18], night);
+  for (const [x, sz] of TREES) {
+    ctx.fillStyle = rgba(tr); ctx.fillRect(x - 1, GROUND - sz * 0.9, 2, sz * 0.9);
+    ctx.fillStyle = rgba(c); ctx.beginPath(); circ(x, GROUND - sz * 1.2, sz * 0.62); circ(x - sz * 0.35, GROUND - sz * 0.9, sz * 0.45); circ(x + sz * 0.35, GROUND - sz * 0.9, sz * 0.45); ctx.fill();
+  }
+}
+function drawRotor(x, y, r, ang, act, col, kind) {
+  ctx.save(); ctx.translate(x, y);
+  ctx.fillStyle = '#0b1320'; ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill();
+  if (act > 0.02) {
+    const g = ctx.createRadialGradient(0, 0, 2, 0, 0, r);
+    g.addColorStop(0, rgba(col, Math.min(0.85, 0.15 + 0.6 * act))); g.addColorStop(1, rgba(col, 0));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill();
+  }
+  ctx.rotate(ang);
+  ctx.strokeStyle = act > 0.02 ? rgba(mix(col, [255, 255, 255], 0.3)) : '#5b6b80'; ctx.lineWidth = 2;
+  const n = kind === 'fan' ? 5 : 9;
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const a = i * TAU / n;
+    ctx.moveTo(Math.cos(a) * 3, Math.sin(a) * 3);
+    if (kind === 'fan') ctx.quadraticCurveTo(Math.cos(a + 0.5) * r * 0.6, Math.sin(a + 0.5) * r * 0.6, Math.cos(a + 0.9) * (r - 3), Math.sin(a + 0.9) * (r - 3));
+    else ctx.lineTo(Math.cos(a) * (r - 3), Math.sin(a) * (r - 3));
+  }
+  ctx.stroke(); ctx.restore();
+  ctx.strokeStyle = '#8aa0b8'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.stroke();
+}
+function drawPlant(s, night) {
+  const pl = s.plant;
+  const wall = mix([200, 207, 216], [46, 54, 72], night), wall2 = mix([172, 180, 194], [38, 46, 62], night), roof = mix([96, 106, 122], [24, 30, 42], night);
+  ctx.fillStyle = rgba(mix([118, 118, 114], [30, 32, 38], night)); ctx.fillRect(544, GROUND - 5, 214, 7);
+  ctx.fillStyle = rgba(wall2); ctx.fillRect(556, 262, 14, GROUND - 262);
+  ctx.fillStyle = rgba(mix([200, 60, 50], [110, 40, 40], night)); ctx.fillRect(556, 266, 14, 5); ctx.fillRect(556, 278, 14, 5);
+  ctx.fillStyle = rgba(wall); ctx.fillRect(572, 302, 76, GROUND - 302);
+  ctx.fillStyle = rgba(roof); ctx.beginPath(); ctx.moveTo(568, 304); ctx.lineTo(610, 290); ctx.lineTo(652, 304); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = rgba(wall); ctx.fillRect(656, 312, 90, GROUND - 312);
+  ctx.fillStyle = rgba(roof); ctx.fillRect(652, 307, 98, 6);
+  ctx.fillStyle = rgba(mix([80, 90, 104], [30, 36, 48], night)); ctx.fillRect(647, 352, 10, GROUND - 352);
+  ctx.strokeStyle = '#c0392b'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(652, 349, 5, 0, TAU); ctx.stroke();
+  ctx.fillStyle = rgba(wall2); ctx.fillRect(737, 294, 6, 14);
+  const lit = night > 0.35;
+  ctx.fillStyle = lit ? 'rgba(255,214,140,0.85)' : rgba(mix([120, 150, 190], [20, 26, 38], night), 0.8);
+  for (let i = 0; i < 4; i++) ctx.fillRect(578 + i * 17, 364, 9, 6);
+  for (let i = 0; i < 5; i++) ctx.fillRect(664 + i * 16, 369, 9, 5);
+  ctx.fillStyle = rgba(mix([30, 40, 56], [10, 14, 22], night)); ctx.fillRect(672, 316, 58, 14);
+  txt('CAES', 701, 327, 10, lit ? C.teal : '#9adbd4', { a: 'center', w: 800, ls: 3 });
+  drawRotor(610, 334, 16, pl.turbA, clamp(Math.max(0, pl.P) / pl.maxGen + pl.boostP / 300, 0, 1.4), AMBER, 'turbine');
+  drawRotor(701, 349, 15, pl.fanA, Math.max(0, -pl.P) / pl.maxComp, TEAL, 'fan');
+}
+function drawPylon(x, top, night) {
+  ctx.strokeStyle = rgba(mix([96, 104, 118], [44, 50, 66], night)); ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.moveTo(x - 9, GROUND); ctx.lineTo(x - 2, top); ctx.lineTo(x + 2, top); ctx.lineTo(x + 9, GROUND);
+  for (let y = GROUND; y > top + 14; y -= 14) {
+    const w1 = lerp(2, 9, (y - top) / (GROUND - top)), w2 = lerp(2, 9, (y - 14 - top) / (GROUND - top));
+    ctx.moveTo(x - w1, y); ctx.lineTo(x + w2, y - 14); ctx.moveTo(x + w1, y); ctx.lineTo(x - w2, y - 14);
+  }
+  ctx.moveTo(x - 12, top + 6); ctx.lineTo(x + 12, top + 6);
+  ctx.stroke();
+}
+function drawGrid(s, night) {
+  drawPylon(775, 300, night); drawPylon(825, 300, night);
+  ctx.strokeStyle = rgba(mix([60, 66, 80], [130, 140, 170], night * 0.4), 0.9); ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 0; i < 3; i++) { const a = WIRE[i], b = WIRE[i + 1]; ctx.moveTo(a[0], a[1]); ctx.quadraticCurveTo((a[0] + b[0]) / 2, (a[1] + b[1]) / 2 + 8, b[0], b[1]); }
+  ctx.stroke();
+  const pl = s.plant, f = Math.abs(pl.P + pl.boostP) / 320;
+  if (f > 0.03) {
+    const col = pl.P + pl.boostP > 0 ? AMBER : TEAL;
+    ctx.fillStyle = rgba(col, Math.min(1, 0.3 + 0.7 * f));
+    ctx.beginPath();
+    for (let k = 0; k < 10; k++) { const t = (((G.wirePh + k * 0.3) % 3) + 3) % 3, p = wirePt(t); circ(p[0], p[1], 1.5 + Math.min(1.5, f)); }
+    ctx.fill();
+  }
+}
+function drawCity(s, night) {
+  const lf = litFrac(s.h), glowA = 0.3 + 0.7 * night, body = mix([112, 128, 156], [16, 22, 38], night);
+  const tx = 1166, dk3 = G.dark[3];
+  ctx.fillStyle = rgba(mix(body, [8, 10, 16], dk3 ? 0.45 : 0));
+  ctx.fillRect(tx - 2.5, 150, 5, GROUND - 150); ctx.fillRect(tx - 1, 128, 2, 24);
+  ctx.beginPath(); ctx.ellipse(tx, 186, 10, 6, 0, 0, TAU); ctx.fill();
+  if (!dk3) {
+    if (Math.sin(G.time * 2.4) > 0) { ctx.fillStyle = '#ff3344'; ctx.beginPath(); ctx.arc(tx, 128, 2, 0, TAU); ctx.fill(); }
+    if (night > 0.3) { ctx.fillStyle = `rgba(255,214,140,${0.8 * night})`; ctx.fillRect(tx - 8, 185, 16, 2); }
+  }
+  const litD = 5 - G.dark.filter(Boolean).length;
+  if (night > 0.2 && litD > 0) {
+    const g = ctx.createRadialGradient(1072, GROUND, 10, 1072, GROUND, 280);
+    g.addColorStop(0, `rgba(255,190,120,${0.16 * night * litD / 5})`); g.addColorStop(1, 'rgba(255,190,120,0)');
+    ctx.fillStyle = g; ctx.fillRect(792, GROUND - 280, 560, 280);
+  }
+  for (const b of CITY) {
+    const c = mix(body, [6, 8, 14], G.dark[b.d] ? 0.55 : 0), sh = 0.86 + b.tone * 0.24;
+    ctx.fillStyle = rgba([c[0] * sh, c[1] * sh, c[2] * sh]);
+    ctx.fillRect(b.x, b.top, b.w, b.h);
+    if (b.roof === 'ant') ctx.fillRect(b.x + b.w * 0.6, b.top - 10, 1.5, 10);
+    else if (b.roof === 'tank') ctx.fillRect(b.x + 3, b.top - 5, 7, 5);
+    else if (b.roof === 'step') ctx.fillRect(b.x + 3, b.top - 6, b.w - 6, 6);
+  }
+  const fl = G.flick;
+  ctx.beginPath();
+  for (const b of CITY) { if (G.dark[b.d] || fl[b.d]) continue; for (const w of b.win) if (w.t < lf) ctx.rect(w.x, w.y, 3, 4); }
+  ctx.fillStyle = `rgba(255,212,128,${glowA})`; ctx.fill();
+  if (fl.some(Boolean)) {
+    ctx.beginPath();
+    for (const b of CITY) { if (G.dark[b.d] || !fl[b.d]) continue; for (const w of b.win) if (w.t < lf) ctx.rect(w.x, w.y, 3, 4); }
+    ctx.fillStyle = `rgba(255,160,90,${glowA * 0.3})`; ctx.fill();
+  }
+  if (night < 0.75) {
+    ctx.beginPath();
+    for (const b of CITY) for (const w of b.win) if (w.t >= lf || G.dark[b.d]) ctx.rect(w.x, w.y, 3, 4);
+    ctx.fillStyle = `rgba(170,200,235,${0.32 * (1 - night)})`; ctx.fill();
+  }
+  for (let x = 884; x < 1272; x += 34) {
+    const d = clamp(Math.floor((x - 872) / 80), 0, 4);
+    ctx.fillStyle = rgba(mix([70, 76, 90], [30, 34, 46], night)); ctx.fillRect(x, GROUND - 13, 1.5, 13);
+    if (night > 0.3 && !G.dark[d]) {
+      ctx.fillStyle = `rgba(255,220,150,${night})`; ctx.fillRect(x - 1, GROUND - 14, 4, 2);
+      ctx.fillStyle = `rgba(255,210,140,${0.12 * night})`; ctx.beginPath(); ctx.moveTo(x + 1, GROUND - 13); ctx.lineTo(x - 7, GROUND); ctx.lineTo(x + 9, GROUND); ctx.closePath(); ctx.fill();
+    }
+  }
+}
+function drawGround(night) {
+  ctx.fillStyle = rgba(mix([74, 112, 58], [18, 30, 24], night)); ctx.fillRect(-30, GROUND - 3, W + 60, 5);
+  ctx.fillStyle = rgba(mix([96, 72, 50], [32, 25, 20], night)); ctx.fillRect(-30, GROUND + 2, W + 60, 3);
+}
+function drawUnderground(s, night) {
+  ctx.drawImage(underCache, 0, GROUND, W, H - GROUND + 30);
+  const pl = s.plant, n = cavCount(s.up), sc = cavScale(s.up), geos = [];
+  for (let i = 0; i < n; i++) geos.push(cavGeom(i, sc));
+  const routes = [[[652, GROUND + 2], [652, geos[0].top + 6]]];
+  for (let i = 1; i < n; i++) routes.push([[652, GROUND + 2], [652, 466], [CAVERNS[i].x, 466], [CAVERNS[i].x, geos[i].top + 6]]);
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const [lw, col] of [[9, '#07090d'], [6, '#465264'], [2, 'rgba(255,255,255,0.18)']]) {
+    ctx.lineWidth = lw; ctx.strokeStyle = col;
+    for (const r of routes) { ctx.beginPath(); r.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]))); ctx.stroke(); }
+  }
+  const f = Math.abs(pl.P) / Math.max(pl.maxGen, pl.maxComp);
+  if (f > 0.03) {
+    ctx.fillStyle = rgba(pl.P > 0 ? AMBER : [150, 255, 245], 0.35 + 0.6 * f);
+    for (const r of routes) {
+      const len = polyLen(r);
+      for (let d = ((G.flowPh % 16) + 16) % 16; d < len; d += 16) { const p = polyAt(r, d); ctx.fillRect(p[0] - 1.5, p[1] - 1.5, 3, 3); }
+    }
+  }
+  for (let i = 0; i < n; i++) drawCavern(CAVERNS[i], geos[i], sc, pl, i === 0);
+  drawGround(night);
+}
+function drawCavern(c, g, sc, pl, main) {
+  const w = c.w * sc, h = c.h * sc, soc = pl.soc;
+  ctx.save();
+  ctx.fillStyle = '#070d11'; ctx.fill(g.path);
+  ctx.clip(g.path);
+  const br = 1 + 0.04 * Math.sin(G.time * (1.5 + soc * 4));
+  const gr = ctx.createRadialGradient(c.x, c.y, 2, c.x, c.y, Math.max(w, h) * 1.15 * br);
+  gr.addColorStop(0, `rgba(110,250,235,${0.08 + 0.5 * soc})`); gr.addColorStop(0.65, `rgba(40,170,180,${0.05 + 0.32 * soc})`); gr.addColorStop(1, `rgba(12,50,60,${0.12 + 0.2 * soc})`);
+  ctx.fillStyle = gr; ctx.fillRect(c.x - w - 8, c.y - h - 8, w * 2 + 16, h * 2 + 16);
+  const k = Math.round(c.dots.length * (0.06 + 0.94 * soc));
+  ctx.fillStyle = 'rgba(220,255,250,0.8)'; ctx.beginPath();
+  for (let i = 0; i < k; i++) { const d = c.dots[i]; ctx.rect(c.x + d.u * w * 0.92 - 1, c.y + d.v * h * 0.92 - 1, 2, 2); }
+  ctx.fill();
+  if (Math.abs(pl.P) > 5) {
+    const jet = ctx.createLinearGradient(0, c.y - h, 0, c.y - h * 0.3);
+    const col = pl.P < 0 ? [170, 255, 245] : AMBER, a = Math.min(0.5, Math.abs(pl.P) / 600);
+    jet.addColorStop(0, rgba(col, a)); jet.addColorStop(1, rgba(col, 0));
+    ctx.fillStyle = jet; ctx.beginPath(); ctx.moveTo(c.x - 4, c.y - h); ctx.lineTo(c.x + 4, c.y - h); ctx.lineTo(c.x + w * 0.5, c.y - h * 0.3); ctx.lineTo(c.x - w * 0.5, c.y - h * 0.3); ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(18,44,86,0.95)'; ctx.beginPath(); ctx.ellipse(c.x, c.y + h * 0.9, w * 0.62, h * 0.12, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(120,170,255,0.35)'; ctx.fillRect(c.x - w * 0.45, c.y + h * 0.79, w * 0.9, 1);
+  ctx.restore();
+  const hot = soc > 0.92 ? (soc - 0.92) / 0.08 : 0;
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = hot > 0 ? rgba(mix([215, 195, 210], [255, 110, 70], hot * (0.6 + 0.4 * Math.sin(G.time * 10)))) : soc < 0.1 ? 'rgba(160,140,150,0.6)' : 'rgba(225,205,220,0.85)';
+  ctx.stroke(g.path);
+  if (hot > 0) {
+    ctx.strokeStyle = rgba([255, 120, 80], hot * 0.9); ctx.lineWidth = 1.2;
+    for (const cr of g.cracks) { ctx.beginPath(); cr.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]))); ctx.stroke(); }
+  }
+  if (main) txt(`${(46 + soc * 26).toFixed(1)} bar`, c.x, c.y + 4, 12, soc < 0.12 ? C.red : '#dffbff', { a: 'center', mono: true, w: 700, stroke: 'rgba(0,0,0,0.6)', sw: 3 });
+}
+
+// ------------------------------------------------------------------ HUD
+function drawHUD(s) {
+  drawTimePanel(s); drawScorePanel(); drawDial(s); drawBanners(s); drawLeftPanel(s); drawRightPanel(s); drawTip(); drawPops();
+}
+function drawTimePanel(s) {
+  panel(16, 12, 286, 108);
+  const h = Math.min(24, s.h), night = nightness(h);
+  if (night < 0.5) {
+    ctx.fillStyle = C.gold; ctx.beginPath(); ctx.arc(40, 45, 8, 0, TAU); ctx.fill();
+    ctx.strokeStyle = C.gold; ctx.lineWidth = 2; ctx.beginPath();
+    for (let i = 0; i < 8; i++) { const a = i * TAU / 8 + G.time * 0.4; ctx.moveTo(40 + Math.cos(a) * 11, 45 + Math.sin(a) * 11); ctx.lineTo(40 + Math.cos(a) * 14, 45 + Math.sin(a) * 14); }
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = '#dfe6ff'; ctx.beginPath(); ctx.arc(40, 45, 10, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#0d1628'; ctx.beginPath(); ctx.arc(45, 41, 9, 0, TAU); ctx.fill();
+  }
+  txt(s.d.short, 62, 53, 16, C.mute, { w: 800, ls: 2 });
+  txt(clockStr(h), 106, 55, 30, C.ink, { mono: true, w: 700 });
+  txt(`DAY ${s.dayIdx + 1}/7`, 288, 34, 11, C.mute, { a: 'right', w: 800, ls: 1.5 });
+  bar(232, 44, 56, 4, s.t / DAY_LEN, C.teal);
+  txt(s.d.title.toUpperCase(), 30, 80, 11, C.amber, { w: 800, ls: 1.2 });
+  txt(`RENEWABLES ${Math.round(s.d.share * 100)}%`, 288, 80, 11, C.green, { a: 'right', w: 800 });
+  const gw = v => (Math.max(0, v) / 1000).toFixed(2);
+  txt(`DEMAND ${gw(s.demandMW)} GW`, 30, 104, 11, C.ink, { mono: true, w: 500 });
+  txt(`WIND ${gw(s.windMW)}`, 166, 104, 11, '#9ad7ff', { mono: true, w: 500 });
+  txt(`SUN ${gw(s.solarMW)}`, 236, 104, 11, C.gold, { mono: true, w: 500 });
+}
+function drawScorePanel() {
+  panel(978, 12, 286, 108);
+  txt('SCORE', 994, 34, 11, C.mute, { w: 800, ls: 2 });
+  txt(`BEST ${fmt(Math.max(G.best.score || 0, G.score))}`, 1250, 34, 11, C.mute, { a: 'right', w: 600, mono: true });
+  txt(fmt(G.shownScore), 994, 74, 34, C.ink, { mono: true, w: 700 });
+  const mcol = G.mult >= 6 ? C.gold : G.mult >= 3 ? C.green : C.teal;
+  ctx.save(); ctx.translate(994, 104); const k = 1 + G.multPulse * 0.45; ctx.scale(k, k);
+  txt(`SYNC ×${G.mult}`, 0, 0, 15, mcol, { w: 900 }); ctx.restore();
+  bar(1092, 96, 158, 6, G.mult >= 8 ? 1 : G.syncT / 2.5, mcol);
+}
+function dialAng(df) { const a = Math.min(1.12, Math.abs(df)); return -Math.PI / 2 + Math.sign(df) * Math.pow(a, 0.6) * Math.PI * 0.42; }
+function drawDial(s) {
+  const cx = 640, cy = 140, R = 104;
+  panel(476, 8, 328, 228, { r: 14 });
+  const a = Math.abs(s.df), zone = a <= 0.05 ? 3 : a <= 0.2 ? 2 : a <= 0.5 ? 1 : 0;
+  const Z = [[-1.12, -0.5, C.red, 0], [-0.5, -0.2, C.amber, 1], [-0.2, -0.05, C.greenDim, 2], [-0.05, 0.05, C.green, 3], [0.05, 0.2, C.greenDim, 2], [0.2, 0.5, C.amber, 1], [0.5, 1.12, C.red, 0]];
+  ctx.lineCap = 'butt';
+  for (const [lo, hi, col, zz] of Z) {
+    ctx.globalAlpha = zz === zone ? 1 : 0.4; ctx.strokeStyle = col; ctx.lineWidth = zz === 3 ? 15 : 11;
+    ctx.beginPath(); ctx.arc(cx, cy, R - 9, dialAng(lo), dialAng(hi)); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = 'rgba(220,235,255,0.5)';
+  for (let i = -10; i <= 10; i++) {
+    const an = dialAng(i / 10), major = i % 5 === 0, r0 = R - 19, r1 = major ? R - 31 : R - 25;
+    ctx.lineWidth = major ? 2 : 1; ctx.beginPath(); ctx.moveTo(cx + Math.cos(an) * r0, cy + Math.sin(an) * r0); ctx.lineTo(cx + Math.cos(an) * r1, cy + Math.sin(an) * r1); ctx.stroke();
+    if (major) txt((50 + i / 10).toFixed(1), cx + Math.cos(an) * (R + 9), cy + Math.sin(an) * (R + 9) + 4, 10, C.mute, { a: 'center', mono: true, w: 600 });
+  }
+  txt('DEFICIT', 494, 152, 9, C.amber, { w: 800, ls: 1 });
+  txt('SURPLUS', 786, 152, 9, C.teal, { a: 'right', w: 800, ls: 1 });
+  const zc = [C.red, C.amber, C.green, C.green][zone];
+  const an = dialAng(G.needle) + (Math.abs(G.needle) > 1.05 ? rnd(-0.03, 0.03) : 0);
+  ctx.save(); ctx.shadowColor = zc; ctx.shadowBlur = 12; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(cx - Math.cos(an) * 12, cy - Math.sin(an) * 12); ctx.lineTo(cx + Math.cos(an) * (R - 14), cy + Math.sin(an) * (R - 14)); ctx.stroke(); ctx.restore();
+  ctx.fillStyle = '#0b1424'; ctx.beginPath(); ctx.arc(cx, cy, 8, 0, TAU); ctx.fill(); ctx.strokeStyle = zc; ctx.lineWidth = 2; ctx.stroke();
+  txt(`${(50 + s.df).toFixed(3)} Hz`, cx, cy + 41, 24, zc, { a: 'center', mono: true, w: 700 });
+  const zw = ['DANGER', 'DRIFTING', 'STABLE', 'PERFECT'][zone];
+  txt(zw, 494, 200, 10, zc, { w: 900, ls: 1.5 });
+  const rc = s.rocof;
+  txt(`RoCoF ${rc >= 0 ? '+' : '−'}${Math.abs(rc).toFixed(2)} Hz/s`, 786, 200, 10, Math.abs(rc) > 0.3 ? C.amber : C.mute, { a: 'right', mono: true, w: 600 });
+  const tx = 494, tw = 292, ty = 206, th = 24, tm = ty + th / 2;
+  ctx.fillStyle = 'rgba(0,0,0,0.32)'; ctx.fillRect(tx, ty, tw, th);
+  const ys = v => tm - Math.sign(v) * Math.pow(Math.min(1, Math.abs(v)), 0.6) * 11;
+  ctx.fillStyle = 'rgba(93,255,154,0.10)'; ctx.fillRect(tx, ys(0.2), tw, ys(-0.2) - ys(0.2));
+  ctx.fillStyle = 'rgba(93,255,154,0.16)'; ctx.fillRect(tx, ys(0.05), tw, ys(-0.05) - ys(0.05));
+  const n = G.trace.length;
+  if (n > 1) {
+    ctx.strokeStyle = 'rgba(234,242,255,0.85)'; ctx.lineWidth = 1.3; ctx.beginPath();
+    for (let i = 0; i < n; i++) { const x = tx + tw - (n - 1 - i) * (tw / 240), y = ys(G.trace[i]); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); }
+    ctx.stroke();
+  }
+}
+function drawBanners(s) {
+  let y = 244, n = 0;
+  for (const e of s.events) {
+    if (!e.warned || (e.done && s.t - e.doneAt > 1.8)) continue;
+    drawBanner(s, e, y); y += 46;
+    if (++n >= 2) break;
+  }
+}
+function drawBanner(s, e, y) {
+  const u = s.t - e.start, def = e.def;
+  const intro = sm(clamp((s.t - e.warnAt) / 0.3, 0, 1)), out = e.done ? sm(clamp((s.t - e.doneAt - 1.3) / 0.5, 0, 1)) : 0;
+  const a = intro * (1 - out);
+  if (a <= 0.01) return;
+  const deficit = e.sign < 0, col = deficit ? AMBER : TEAL;
+  const x = 470 + (1 - intro) * 30, w = 340, h = 40, urgent = u < 0 && u > -1.2;
+  const pulse = urgent ? 0.5 + 0.5 * Math.sin(G.time * 16) : 0;
+  ctx.save(); ctx.globalAlpha = a;
+  panel(x, y, w, h, { r: 8, fill: 'rgba(8,14,26,0.93)', edge: rgba(col, 0.45 + pulse * 0.5), lw: urgent ? 2 : 1 });
+  ctx.fillStyle = rgba(col, 0.9); ctx.fillRect(x, y + 4, 3, h - 8);
+  drawIcon(def.icon, x + 24, y + h / 2, 24, rgba(col));
+  txt(def.name, x + 44, y + 17, 13, C.ink, { w: 800, ls: 1 });
+  const sub = e.type === 'eclipse' ? `DEFICIT −${e.A} MW, THEN A SURPLUS` : deficit ? `DEFICIT −${e.A} MW  ·  GENERATE ▲` : `SURPLUS +${e.A} MW  ·  COMPRESS ▼`;
+  txt(sub, x + 44, y + 32, 10.5, rgba(col), { w: 700 });
+  if (u < 0) txt(`${(-u).toFixed(1)}s`, x + w - 12, y + 26, 16, urgent ? C.red : C.ink, { a: 'right', mono: true, w: 700 });
+  else if (!e.done) txt('NOW', x + w - 12, y + 26, 15, rgba(col), { a: 'right', w: 900, ls: 1 });
+  else if (e.result) txt(e.result.label, x + w - 12, y + 26, 12, e.result.col, { a: 'right', w: 900 });
+  const pf = u < 0 ? clamp(-u / e.lead, 0, 1) : clamp(1 - u / e.dur, 0, 1);
+  ctx.fillStyle = rgba(col, 0.6); ctx.fillRect(x + 3, y + h - 3, (w - 6) * pf, 2);
+  ctx.restore();
+}
+function drawLeftPanel(s) {
+  const x = 16, y = 452, w = 300, h = 254, pl = s.plant;
+  panel(x, y, w, h);
+  const f = G.stab / G.maxStab, sc = f > 0.6 ? C.green : f > 0.3 ? C.amber : C.red;
+  txt('GRID STABILITY', x + 16, y + 22, 11, C.mute, { w: 800, ls: 1.5 });
+  txt(`${Math.round(f * 100)}%`, x + w - 16, y + 22, 13, sc, { a: 'right', mono: true, w: 700 });
+  bar(x + 16, y + 30, w - 32, 12, G.stabShown / G.maxStab, 'rgba(255,255,255,0.55)');
+  bar(x + 16, y + 30, w - 32, 12, f, sc, 'rgba(0,0,0,0)');
+  for (let i = 0; i < 5; i++) {
+    const dx = x + 16 + i * 24, dy = y + 52, dk = G.dark[i];
+    ctx.fillStyle = dk ? '#2a3344' : '#c9d6ea';
+    ctx.beginPath(); ctx.moveTo(dx, dy + 6); ctx.lineTo(dx + 8, dy); ctx.lineTo(dx + 16, dy + 6); ctx.lineTo(dx + 16, dy + 16); ctx.lineTo(dx, dy + 16); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = dk ? '#11161f' : G.flick[i] ? '#8a6a3a' : '#ffd27a';
+    ctx.fillRect(dx + 3, dy + 8, 4, 4); ctx.fillRect(dx + 9, dy + 8, 4, 4);
+  }
+  txt(`${5 - G.dark.filter(Boolean).length}/5 DISTRICTS LIT`, x + w - 16, y + 65, 10, C.mute, { a: 'right', w: 700 });
+  const warnC = pl.soc < 0.12 || pl.soc > 0.95, blink = warnC && ((G.time * 4) | 0) % 2 === 0;
+  txt('CAVERN PRESSURE', x + 16, y + 92, 11, C.mute, { w: 800, ls: 1.5 });
+  txt(`${(46 + pl.soc * 26).toFixed(1)} bar · ${Math.round(pl.soc * 100)}%`, x + w - 16, y + 92, 12, blink ? C.red : C.teal, { a: 'right', mono: true, w: 700 });
+  const bx = x + 16, by = y + 100, bw = w - 32, bh = 12;
+  roundRect(bx, by, bw, bh, 6); ctx.fillStyle = 'rgba(255,255,255,0.07)'; ctx.fill();
+  const gr = ctx.createLinearGradient(bx, 0, bx + bw, 0); gr.addColorStop(0, '#0f5c5a'); gr.addColorStop(1, '#6ff7ea');
+  if (pl.soc > 0.003) { roundRect(bx, by, Math.max(bh, bw * pl.soc), bh, 6); ctx.fillStyle = gr; ctx.fill(); }
+  if (blink) { roundRect(bx, by, bw, bh, 6); ctx.strokeStyle = C.red; ctx.lineWidth = 1.5; ctx.stroke(); }
+  txt('46', bx, by + 24, 9, C.dim, { mono: true, w: 600 }); txt('72 bar', bx + bw, by + 24, 9, C.dim, { a: 'right', mono: true, w: 600 });
+  txt(`≈ ${(pl.soc * pl.Ecap / pl.maxGen / HOUR).toFixed(1)} h of full output stored`, bx + bw / 2, by + 24, 10, C.mute, { a: 'center', w: 600 });
+  txt('FORECAST · NEXT 6 H', x + 16, y + 150, 11, C.mute, { w: 800, ls: 1.5 });
+  drawForecast(s, x + 16, y + 158, w - 32, 64);
+}
+function drawForecast(s, x, y, w, h) {
+  ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.fillRect(x, y, w, h);
+  const mid = y + h / 2, span = 6, n = 60, k = (h / 2 - 3) / 340, pts = [];
+  for (let i = 0; i <= n; i++) { const hh = s.h + span * i / n; if (hh > 24) break; pts.push([x + w * i / n, mid - clamp((structMW(hh, s.d) + schedMW(hh, s.d) * s.d.saw) * k, -h / 2 + 2, h / 2 - 2)]); }
+  if (pts.length > 1) {
+    const path = new Path2D(); path.moveTo(pts[0][0], mid); for (const p of pts) path.lineTo(p[0], p[1]); path.lineTo(pts[pts.length - 1][0], mid); path.closePath();
+    ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h / 2); ctx.clip(); ctx.fillStyle = 'rgba(63,224,208,0.55)'; ctx.fill(path); ctx.restore();
+    ctx.save(); ctx.beginPath(); ctx.rect(x, mid, w, h / 2); ctx.clip(); ctx.fillStyle = 'rgba(255,179,71,0.6)'; ctx.fill(path); ctx.restore();
+  }
+  const endX = x + w * (24 - s.h) / span;
+  if (endX < x + w) { ctx.fillStyle = 'rgba(255,255,255,0.05)'; ctx.fillRect(endX, y, x + w - endX, h); if (endX < x + w - 52) txt('MIDNIGHT', x + w - 4, y + 10, 8, C.dim, { a: 'right', w: 800 }); }
+  ctx.fillStyle = 'rgba(255,255,255,0.25)'; ctx.fillRect(x, mid, w, 1);
+  for (let hr = Math.ceil(s.h); hr <= Math.min(24, s.h + span); hr++) {
+    const px = x + w * (hr - s.h) / span;
+    ctx.fillStyle = 'rgba(255,255,255,0.3)'; ctx.fillRect(px, mid - 2, 1, 4);
+    if (hr % 2 === 0) txt(String(hr).padStart(2, '0'), px, y + h + 11, 9, C.dim, { a: 'center', mono: true, w: 600 });
+  }
+  for (const e of s.events) {
+    if (!e.special || e.start <= s.t) continue;
+    const hh = e.start / HOUR; if (hh > s.h + span) continue;
+    const px = x + w * (hh - s.h) / span;
+    ctx.fillStyle = C.gold; ctx.fillRect(px, y, 1.5, h);
+    drawIcon(e.def.icon, px, y + 9, 13, C.gold);
+  }
+  txt('SURPLUS · COMPRESS', x + 4, y + 10, 8.5, C.teal, { w: 800 });
+  txt('DEFICIT · GENERATE', x + 4, y + h - 4, 8.5, C.amber, { w: 800 });
+}
+function drawRightPanel(s) {
+  const x = 964, y = 452, w = 300, h = 254, pl = s.plant;
+  panel(x, y, w, h);
+  drawLever(s);
+  const out = pl.P + pl.boostP, col = out > 3 ? C.amber : out < -3 ? C.teal : C.mute, cx = x + 84;
+  const blink = ((G.time * 4) | 0) % 2 === 0;
+  txt('CAES PLANT', cx, y + 24, 11, C.mute, { w: 800, ls: 1.5 });
+  let mode = pl.boostP > 5 ? 'GAS BOOST!' : out > 3 ? 'GENERATING' : out < -3 ? 'COMPRESSING' : 'IDLE', mcol = col;
+  if (pl.limited === 'empty') { mode = 'CAVERN EMPTY'; mcol = blink ? C.red : '#aa3344'; }
+  else if (pl.vent > 1) { mode = 'VENTING AIR'; mcol = blink ? C.red : C.amber; }
+  txt(mode, cx, y + 50, 16, mcol, { w: 900, ls: 1 });
+  const mw = Math.round(out);
+  txt(`${mw > 0 ? '+' : mw < 0 ? '−' : ''}${Math.abs(mw)} MW`, cx, y + 86, 30, col, { mono: true, w: 700 });
+  txt(`+${pl.maxGen} / −${pl.maxComp} MW · ramp ${Math.round(pl.ramp)}/s`, cx, y + 106, 10, C.dim, { w: 600 });
+  txt('GAS BOOST', cx, y + 134, 11, C.mute, { w: 800, ls: 1.5 });
+  txt('SPACE', x + w - 16, y + 134, 10, C.mute, { a: 'right', mono: true, w: 700 });
+  for (let i = 0; i < pl.boostMax; i++) drawIcon('flame', cx + 10 + i * 26, y + 154, 20, i < pl.boosts ? (pl.boostT > 0 && i === pl.boosts ? C.gold : C.amber) : 'rgba(255,255,255,0.15)');
+  if (pl.boostT > 0) txt('BURNING', x + w - 16, y + 160, 11, blink ? C.gold : C.amber, { a: 'right', w: 900 });
+  const lines = ['W / S  or  ↑ / ↓   move lever', 'SHIFT  fine control   ·   X  idle', 'Mouse wheel or drag the lever', 'P  pause   ·   M  mute'];
+  lines.forEach((l, i) => txt(l, cx, y + 194 + i * 16, 10.5, C.mute, { w: 600 }));
+}
+function drawLever(s) {
+  const { x, top, bot, mid } = LEV, pl = s.plant;
+  txt('GEN', x, top - 10, 10, C.amber, { a: 'center', w: 900, ls: 1 });
+  txt('COMP', x, bot + 22, 10, C.teal, { a: 'center', w: 900, ls: 1 });
+  roundRect(x - 8, top - 4, 16, bot - top + 8, 8); ctx.fillStyle = '#050a12'; ctx.fill(); ctx.strokeStyle = 'rgba(130,190,255,0.3)'; ctx.lineWidth = 1; ctx.stroke();
+  for (let i = -4; i <= 4; i++) {
+    const yy = mid - (i / 4) * (mid - top);
+    ctx.fillStyle = i === 0 ? 'rgba(255,255,255,0.6)' : 'rgba(255,255,255,0.2)';
+    ctx.fillRect(x - 22, yy, i === 0 ? 10 : 6, 1); ctx.fillRect(x + (i === 0 ? 12 : 16), yy, i === 0 ? 10 : 6, 1);
+  }
+  const pn = pl.P >= 0 ? pl.P / pl.maxGen : pl.P / pl.maxComp, yP = mid - pn * (mid - top);
+  ctx.fillStyle = pn >= 0 ? C.amber : C.teal; ctx.fillRect(x - 4, Math.min(mid, yP), 8, Math.abs(yP - mid));
+  if (pl.boostP > 5) { ctx.fillStyle = C.gold; ctx.fillRect(x - 4, top - 4, 8, 6); }
+  const yK = mid - s.lever * (mid - top), kc = s.lever > 0.02 ? AMBER : s.lever < -0.02 ? TEAL : [200, 210, 230];
+  ctx.save(); ctx.shadowColor = rgba(kc, 0.8); ctx.shadowBlur = 8 + G.leverFlash * 26;
+  roundRect(x - 20, yK - 8, 40, 16, 5); ctx.fillStyle = rgba(mix([30, 40, 56], kc, 0.35)); ctx.fill(); ctx.restore();
+  roundRect(x - 20, yK - 8, 40, 16, 5); ctx.strokeStyle = rgba(kc); ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.5)'; for (let i = -1; i <= 1; i++) ctx.fillRect(x - 10, yK + i * 4 - 0.5, 20, 1);
+}
+function drawTip() {
+  if (!G.tip) return;
+  const t = G.tip.t, d = G.tip.dur, a = Math.min(1, t / 0.25) * (1 - sstep(d - 0.4, d, t));
+  font(15, 600); const tw = ctx.measureText(G.tip.text).width + 58;
+  const x = 640 - tw / 2, y = 394 + (1 - a) * 10;
+  ctx.save(); ctx.globalAlpha = a;
+  panel(x, y, tw, 36, { fill: 'rgba(10,24,40,0.94)', edge: 'rgba(63,224,208,0.6)', r: 18 });
+  ctx.fillStyle = C.teal; ctx.beginPath(); ctx.arc(x + 20, y + 18, 9, 0, TAU); ctx.fill();
+  txt('i', x + 20, y + 23, 13, '#04211f', { a: 'center', w: 900 });
+  txt(G.tip.text, x + 36, y + 23, 15, C.ink, { w: 600 });
+  ctx.restore();
+}
+function drawDanger(s) {
+  const dang = Math.max(clamp((-s.df - 0.4) / 0.6, 0, 1), clamp((0.4 - G.stab / G.maxStab) / 0.4, 0, 1));
+  if (dang <= 0.01) return;
+  const pulse = 0.6 + 0.4 * Math.sin(G.time * 8);
+  const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.92);
+  g.addColorStop(0, 'rgba(255,40,60,0)'); g.addColorStop(1, `rgba(255,30,50,${0.36 * dang * pulse})`);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+
+// ------------------------------------------------------------------ screens
+function drawLogo(cx, cy) {
+  const letters = ['C', 'A', 'E', 'S'];
+  font(150, 900);
+  const ws = letters.map(l => ctx.measureText(l).width), gap = 16, total = ws.reduce((a, b) => a + b, 0) + gap * 3;
+  let x = cx - total / 2;
+  letters.forEach((l, i) => {
+    const ph = G.time * 2.2 + i * 0.9, bob = Math.sin(ph) * 4, sq = 1 + Math.sin(ph + 1.2) * 0.03;
+    ctx.save(); ctx.translate(x + ws[i] / 2, cy + bob); ctx.scale(1 / sq, sq);
+    font(150, 900); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const g = ctx.createLinearGradient(0, -60, 0, 55); g.addColorStop(0, '#ffffff'); g.addColorStop(0.55, '#8ff5ea'); g.addColorStop(1, '#16a196');
+    ctx.shadowColor = 'rgba(63,224,208,0.65)'; ctx.shadowBlur = 34; ctx.fillStyle = g; ctx.fillText(l, 0, 0);
+    ctx.shadowBlur = 0; ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.strokeText(l, 0, 0);
+    ctx.restore();
+    x += ws[i] + gap;
+  });
+}
+function drawTitleScreen() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, 'rgba(2,5,12,0.84)'); g.addColorStop(0.5, 'rgba(2,5,12,0.5)'); g.addColorStop(1, 'rgba(2,5,12,0.82)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.lineWidth = 1;
+  for (const b of BUBBLES) { ctx.strokeStyle = `rgba(120,240,230,${b.a})`; ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TAU); ctx.stroke(); }
+  drawLogo(640, 168);
+  txt('COMPRESSED  AIR  ENERGY  STORAGE', 640, 262, 15, '#9fe9e0', { a: 'center', w: 800, ls: 4 });
+  txt('Brinemoor is going 100% renewable this week. Store the wind in a salt cavern,', 640, 304, 16, 'rgba(234,242,255,0.88)', { a: 'center', w: 500 });
+  txt('spend it when the city needs it, and never let the grid slip off 50 Hz.', 640, 326, 16, 'rgba(234,242,255,0.88)', { a: 'center', w: 500 });
+  button('start', 'START THE WEEK', 500, 366, 280, 54, { size: 19, key: 'ENTER', primary: true });
+  button('howto', 'HOW TO PLAY', 500, 430, 280, 42, { key: 'H' });
+  button('sound', Snd.muted ? 'SOUND: OFF' : 'SOUND: ON', 500, 482, 280, 42, { key: 'M' });
+  const b = G.best;
+  const line = b.score > 0 ? `BEST SCORE  ${fmt(b.score)}   ·   ${b.won ? 'WEEK COMPLETED' : 'REACHED ' + DAYS[clamp(b.day, 0, 6)].name}` : 'NO HIGH SCORE YET: BE THE FIRST OPERATOR TO SURVIVE THE WEEK';
+  txt(line, 640, 566, 13, C.gold, { a: 'center', w: 800, ls: 1.5 });
+  txt('W/S or ↑/↓ lever  ·  SHIFT fine  ·  X idle  ·  SPACE gas boost  ·  P pause  ·  M mute', 640, 694, 12, C.mute, { a: 'center', w: 600 });
+}
+function drawHowto() {
+  ctx.fillStyle = 'rgba(2,5,12,0.8)'; ctx.fillRect(0, 0, W, H);
+  panel(110, 30, 1060, 660, { r: 18, fill: 'rgba(8,15,28,0.96)', edge: 'rgba(63,224,208,0.4)' });
+  txt('HOW TO RUN A CAES PLANT', 640, 78, 26, C.ink, { a: 'center', w: 900, ls: 3 });
+  txt('Compressed Air Energy Storage turns surplus power into pressure, and pressure back into power.', 640, 104, 14, C.mute, { a: 'center', w: 500 });
+  const secs = [
+    ['dial', 'KEEP 50 HZ', 'Supply must match demand every second. Too little power and the grid frequency falls; too much and it rises. Keep the needle in the green and the city stays lit.'],
+    ['lever', 'MOVE THE LEVER', 'Needle falling? Push UP (W / ↑) to GENERATE: air from the cavern spins the turbine. Needle rising? Pull DOWN (S / ↓) to COMPRESS surplus power into the cavern.'],
+    ['cavern', 'MANAGE THE AIR', 'The salt cavern is your battery. Fill it on windy nights and sunny middays, spend it in the morning and evening peaks. The FORECAST shows what is coming.'],
+    ['trip', 'READ THE WARNINGS', 'Kettle surges, cloud fronts, gusts and plant trips are announced seconds ahead. Move early. SPACE fires an emergency gas boost: limited, and it costs points.'],
+  ];
+  secs.forEach(([ic, head, body], i) => {
+    const x = 150 + (i % 2) * 500, y = 136 + Math.floor(i / 2) * 160;
+    roundRect(x, y, 70, 70, 12); ctx.fillStyle = 'rgba(63,224,208,0.08)'; ctx.fill(); ctx.strokeStyle = 'rgba(63,224,208,0.35)'; ctx.lineWidth = 1; ctx.stroke();
+    drawIcon(ic, x + 35, y + 35, 42, i === 3 ? C.amber : C.teal);
+    txt(head, x + 90, y + 18, 16, C.teal, { w: 900, ls: 2 });
+    wrap(body, 360, 14, 500).forEach((l, j) => txt(l, x + 90, y + 42 + j * 20, 14, 'rgba(234,242,255,0.88)', { w: 500 }));
+  });
+  txt('SCORING', 150, 470, 14, C.gold, { w: 900, ls: 2 });
+  wrap('Hold the bright green band (±0.05 Hz) to build your SYNC multiplier up to ×8. Grid stability recovers inside ±0.2 Hz, bleeds slowly outside it and collapses fast beyond ±0.5 Hz. If it hits zero, Brinemoor blacks out. Ride out events cleanly for bonuses, pick an upgrade every night, and survive Monday to Sunday.', 960, 14, 500)
+    .forEach((l, j) => txt(l, 150, 492 + j * 20, 14, 'rgba(234,242,255,0.88)', { w: 500 }));
+  const keysList = [['W S ↑ ↓', 'lever'], ['SHIFT', 'fine'], ['X', 'idle'], ['WHEEL / DRAG', 'lever'], ['SPACE', 'gas boost'], ['P', 'pause'], ['M', 'mute']];
+  let kx = 150; const ky = 582;
+  for (const [k, d] of keysList) {
+    font(12, 800, true); const kw = ctx.measureText(k).width + 16;
+    roundRect(kx, ky - 15, kw, 22, 5); ctx.fillStyle = 'rgba(255,255,255,0.08)'; ctx.fill(); ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.lineWidth = 1; ctx.stroke();
+    txt(k, kx + kw / 2, ky + 0.5, 12, C.ink, { a: 'center', mono: true, w: 800 });
+    const dw = txt(d, kx + kw + 6, ky + 0.5, 12, C.mute, { w: 600 });
+    kx += kw + dw + 22;
+  }
+  button('back', 'BACK', 400, 622, 200, 44, { key: 'ESC' });
+  button('start', 'START THE WEEK', 640, 622, 240, 44, { key: 'ENTER', primary: true });
+}
+function drawIntro(s) {
+  ctx.fillStyle = 'rgba(2,5,12,0.55)'; ctx.fillRect(0, 0, W, H);
+  const x = 330, y = 168, w = 620, h = 372, k = sm(clamp(G.stateT / 0.35, 0, 1));
+  ctx.save(); ctx.globalAlpha = k; ctx.translate(0, (1 - k) * 24);
+  panel(x, y, w, h, { r: 16, fill: 'rgba(8,15,28,0.96)', edge: 'rgba(63,224,208,0.45)' });
+  txt(`DAY ${G.day + 1} OF 7`, 640, y + 40, 13, C.teal, { a: 'center', w: 900, ls: 4 });
+  txt(s.d.name, 640, y + 98, 56, C.ink, { a: 'center', w: 900, ls: 3 });
+  txt(s.d.title, 640, y + 132, 20, C.amber, { a: 'center', w: 800 });
+  const lines = wrap(s.d.blurb, 530, 15, 500);
+  lines.forEach((l, i) => txt(l, 640, y + 168 + i * 21, 15, 'rgba(234,242,255,0.88)', { a: 'center', w: 500 }));
+  const ny = y + 168 + lines.length * 21 + 10;
+  wrap(s.d.news, 540, 13, 700).forEach((l, i) => txt(l, 640, ny + i * 18, 13, C.gold, { a: 'center', w: 700 }));
+  const chips = [`RENEWABLES ${Math.round(s.d.share * 100)}%`, `GRID INERTIA ${Math.round(s.M / 7)}%`, `COAL UNITS ${s.d.towers}`];
+  let cx = 640 - 240; font(11, 800);
+  chips.forEach((c, i) => {
+    const cw = 150; roundRect(cx + i * 165, y + h - 106, cw, 24, 12);
+    ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.fill(); ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1; ctx.stroke();
+    txt(c, cx + i * 165 + cw / 2, y + h - 90, 11, i === 1 && s.dayIdx > 0 ? C.amber : C.mute, { a: 'center', w: 800, ls: 1 });
+  });
+  button('go', 'START SHIFT', 530, y + h - 66, 220, 46, { key: 'ENTER', primary: true, size: 16 });
+  ctx.restore();
+}
+function drawDayEnd(s) {
+  ctx.fillStyle = 'rgba(2,5,12,0.6)'; ctx.fillRect(0, 0, W, H);
+  const de = G.dayEnd, x = 350, y = 112, w = 580, h = 486;
+  panel(x, y, w, h, { r: 16, fill: 'rgba(8,15,28,0.96)', edge: 'rgba(93,255,154,0.45)' });
+  txt(`${s.d.name} COMPLETE`, 640, y + 52, 30, C.green, { a: 'center', w: 900, ls: 2 });
+  txt(de.flavor, 640, y + 80, 14, C.mute, { a: 'center', w: 500 });
+  de.rows.forEach((r, i) => {
+    if (i >= de.i) return;
+    const ry = y + 126 + i * 42;
+    ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.06)'; ctx.fillRect(x + 20, ry - 24, w - 40, 36);
+    txt(r.label, x + 36, ry, 14, C.ink, { w: 600 });
+    txt(r.val, x + 400, ry, 13, C.mute, { a: 'right', mono: true, w: 600 });
+    txt(r.pts == null ? '' : r.pts ? `+${fmt(r.pts)}` : '—', x + w - 36, ry, 15, r.pts ? C.gold : C.dim, { a: 'right', mono: true, w: 800 });
+  });
+  const ty = y + 126 + de.rows.length * 42 + 4;
+  if (de.i >= de.rows.length) {
+    ctx.fillStyle = 'rgba(255,255,255,0.2)'; ctx.fillRect(x + 20, ty - 18, w - 40, 1);
+    txt(`DAY BONUS  ×${de.k.toFixed(1)}`, x + 36, ty + 8, 13, C.mute, { w: 800, ls: 1 });
+    txt(`+${fmt(de.total)}`, x + w - 36, ty + 10, 24, C.gold, { a: 'right', mono: true, w: 800 });
+    button('cont', G.day >= 6 ? 'FINISH THE WEEK' : 'CHOOSE AN UPGRADE', 500, y + h - 62, 280, 44, { key: 'ENTER', primary: true });
+  }
+}
+function drawUpgrade() {
+  ctx.fillStyle = 'rgba(2,5,12,0.84)'; ctx.fillRect(0, 0, W, H);
+  txt('NIGHT SHIFT', 640, 118, 14, C.teal, { a: 'center', w: 900, ls: 5 });
+  txt('Choose one upgrade for your plant', 640, 158, 30, C.ink, { a: 'center', w: 800 });
+  const nd = DAYS[Math.min(6, G.day + 1)];
+  txt(`Tomorrow: ${nd.name}  ·  ${nd.title}`, 640, 190, 15, C.amber, { a: 'center', w: 700 });
+  G.offer.forEach((u, i) => {
+    const x = 170 + i * 320, y0 = 226, w = 300, h = 310;
+    const hov = mouse.x >= x && mouse.x <= x + w && mouse.y >= y0 && mouse.y <= y0 + h;
+    UI.btns.push({ id: 'u' + i, x, y: y0, w, h }); if (hov) UI.hoverNow = 'u' + i;
+    const k = sm(clamp((G.stateT - i * 0.08) / 0.35, 0, 1)), y = y0 - (hov ? 6 : 0) + Math.sin(G.time * 2 + i) * 2;
+    ctx.save(); ctx.globalAlpha = k; ctx.translate(0, (1 - k) * 30);
+    panel(x, y, w, h, { r: 16, fill: hov ? 'rgba(16,36,48,0.97)' : 'rgba(9,17,30,0.96)', edge: hov ? C.teal : 'rgba(130,190,255,0.3)', lw: hov ? 2 : 1 });
+    const lvl = G.up[u.id] || 0;
+    ctx.fillStyle = 'rgba(63,224,208,0.1)'; ctx.beginPath(); ctx.arc(x + w / 2, y + 74, 42, 0, TAU); ctx.fill();
+    drawIcon(u.icon, x + w / 2, y + 74, 52, hov ? '#ffffff' : C.teal);
+    txt(u.name, x + w / 2, y + 150, 21, C.ink, { a: 'center', w: 800 });
+    txt(lvl ? `LEVEL ${lvl} → ${lvl + 1} OF ${u.max}` : u.max > 1 ? `NEW · UP TO LEVEL ${u.max}` : 'NEW', x + w / 2, y + 174, 11, C.gold, { a: 'center', w: 800, ls: 1.5 });
+    wrap(u.desc, w - 48, 14, 500).forEach((l, j) => txt(l, x + w / 2, y + 206 + j * 20, 14, 'rgba(234,242,255,0.86)', { a: 'center', w: 500 }));
+    roundRect(x + w / 2 - 16, y + h - 44, 32, 28, 6); ctx.fillStyle = 'rgba(255,255,255,0.08)'; ctx.fill(); ctx.strokeStyle = 'rgba(255,255,255,0.3)'; ctx.lineWidth = 1; ctx.stroke();
+    txt(String(i + 1), x + w / 2, y + h - 24, 15, C.ink, { a: 'center', mono: true, w: 800 });
+    ctx.restore();
+  });
+  txt('Press 1, 2 or 3, or click a card', 640, 580, 13, C.mute, { a: 'center', w: 600 });
+}
+function drawPause() {
+  ctx.fillStyle = 'rgba(2,5,12,0.62)'; ctx.fillRect(0, 0, W, H);
+  panel(470, 230, 340, 240, { r: 16, fill: 'rgba(8,15,28,0.96)', edge: 'rgba(63,224,208,0.45)' });
+  txt('PAUSED', 640, 290, 34, C.ink, { a: 'center', w: 900, ls: 6 });
+  txt('The grid waits for you. For now.', 640, 318, 13, C.mute, { a: 'center', w: 500 });
+  button('resume', 'RESUME', 520, 348, 240, 44, { key: 'P', primary: true });
+  button('quit', 'QUIT TO TITLE', 520, 404, 240, 40, { key: 'Q' });
+}
+function drawResults(title, col, sub, won) {
+  txt(title, 640, 200, won ? 70 : 96, col, { a: 'center', w: 900, ls: won ? 6 : 10, stroke: 'rgba(0,0,0,0.5)', sw: 6 });
+  txt(sub, 640, 250, 18, C.ink, { a: 'center', w: 500 });
+  panel(430, 280, 420, 200, { r: 16, fill: 'rgba(8,15,28,0.92)', edge: rgba(won ? [93, 255, 154] : RED, 0.45) });
+  txt('FINAL SCORE', 640, 316, 12, C.mute, { a: 'center', w: 800, ls: 3 });
+  txt(fmt(G.shownScore), 640, 366, 46, C.ink, { a: 'center', w: 800, mono: true });
+  if (G.newBest) { const p = 1 + 0.06 * Math.sin(G.time * 8); ctx.save(); ctx.translate(640, 398); ctx.scale(p, p); txt('NEW HIGH SCORE!', 0, 0, 17, C.gold, { a: 'center', w: 900, ls: 2 }); ctx.restore(); }
+  else txt(`BEST ${fmt(G.best.score)}`, 640, 398, 14, C.gold, { a: 'center', w: 700, mono: true });
+  const T = G.totals, days = Math.max(1, T.days);
+  txt(`In band ${Math.round(T.good / (DAY_LEN * days) * 100)}%  ·  Events nailed ${T.nailed}/${T.events}  ·  Boosts ${T.boosts}  ·  Districts lost ${T.shed}`, 640, 444, 12, C.mute, { a: 'center', w: 600 });
+  button('retry', won ? 'PLAY AGAIN' : 'TRY AGAIN', 500, 504, 280, 50, { key: 'ENTER', primary: true, size: 17 });
+  button('title', 'TITLE SCREEN', 500, 566, 280, 40, { key: 'ESC' });
+}
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(0, 0, W, H);
+  const fl = Math.random() < 0.05 ? 0.35 : 1;
+  drawResults('BLACKOUT', rgba(RED, fl), `Brinemoor went dark on ${DAYS[G.goInfo.day].name} at ${G.goInfo.time}.`, false);
+  txt(G.goHint, 640, 650, 13, C.teal, { a: 'center', w: 600 });
+}
+function drawVictory() {
+  ctx.fillStyle = 'rgba(2,5,12,0.35)'; ctx.fillRect(0, 0, W, H);
+  drawResults('WEEK COMPLETE', C.green, 'Brinemoor ran seven days on wind, sun and compressed air.', true);
+}
+
+// ------------------------------------------------------------------ game state
+const UI = { btns: [], hoverNow: null, hoverPrev: null };
+const G = {
+  state: 'title', stateT: 0, time: 0, acc: 0, aacc: 0,
+  sim: null, attract: null,
+  up: {}, day: 0, score: 0, shownScore: 0, mult: 1, multPulse: 0, syncT: 0, offT: 0, zone: 2,
+  stab: 100, stabShown: 100, maxStab: 100, soc: 0.38,
+  dark: [false, false, false, false, false], flick: [0, 0, 0, 0, 0],
+  trace: [], traceT: 0, needle: 0, needleV: 0,
+  trauma: 0, flashA: 0, flashCol: '#fff', bolt: null, flowPh: 0, wirePh: 0, plumeT: 0,
+  tips: {}, tip: null, tipGap: 0, dragLever: false, leverFlash: 0, alarmT: 0, creakT: 1, venting: false, curtailing: false,
+  totals: { good: 0, perfect: 0, nailed: 0, events: 0, boosts: 0, shed: 0, days: 0 },
+  dayEnd: null, offer: [], newBest: false, boT: 0, goInfo: null, goHint: '', fwT: 0,
+  best: Object.assign({ score: 0, day: -1, won: false }, Store.get('caes_best', {}) || {}),
+};
+const UPGRADES = [
+  { id: 'cavern', name: 'New Cavern', max: 3, icon: 'cavern', desc: 'Leach another chamber into the salt dome: +35% air storage.' },
+  { id: 'turbine', name: 'Heavy Turbine', max: 3, icon: 'turbine', desc: '+80 MW of generating power for the morning and evening peaks.' },
+  { id: 'compressor', name: 'Booster Compressor', max: 3, icon: 'fan', desc: '+80 MW of compression. Soak up bigger surpluses.' },
+  { id: 'valves', name: 'Fast Valves', max: 2, icon: 'valve', desc: 'Your plant follows the lever 50% faster.' },
+  { id: 'thermal', name: 'Thermal Store', max: 1, icon: 'heat', desc: 'Adiabatic CAES: keep the heat of compression. Charging efficiency 78% → 95%.' },
+  { id: 'radar', name: 'Weather Radar', max: 2, icon: 'radar', desc: 'Every event warning arrives 1.5 s earlier.' },
+  { id: 'peaker', name: 'Gas Peaker', max: 2, icon: 'flame', desc: '+1 emergency gas boost per day, and each boost hits harder.' },
+  { id: 'hardening', name: 'Grid Hardening', max: 3, icon: 'shield', desc: '+25 max stability, and a full repair right now.' },
+  { id: 'syncon', name: 'Synchronous Condenser', max: 2, icon: 'flywheel', desc: 'A giant spinning flywheel: +30% grid inertia, so the needle swings slower.' },
+  { id: 'droop', name: 'Droop Controller', max: 2, icon: 'auto', desc: 'Automatic primary response: the plant leans against frequency drift on its own.' },
+];
+const TIPS = [
+  { id: 'intro', day0: true, when: s => s.t > 0.6, text: 'Keep the needle in the green. Brinemoor runs at exactly 50 Hz.' },
+  { id: 'low', day0: true, when: s => s.df < -0.1, text: 'Needle falling = not enough power. Push the lever UP (W / ↑) to GENERATE.' },
+  { id: 'high', day0: true, when: s => s.df > 0.1, text: 'Needle rising = too much power. Pull the lever DOWN (S / ↓) to COMPRESS air.' },
+  { id: 'warn', day0: true, when: s => s.events.some(e => e.warned && !e.fired), text: 'Incoming event! The banner tells you which way to push. Move early.' },
+  { id: 'sync', day0: true, when: () => G.mult >= 2, text: 'Hold the bright green band to grow your SYNC multiplier, up to ×8.' },
+  { id: 'fcst', day0: true, when: s => s.h > 9.6, text: 'Check the FORECAST: store air at midday, spend it in the evening peak.' },
+  { id: 'trip', day0: false, when: s => s.flags.trip > 0 && s.plant.boosts > 0, text: 'Plant trip! Tap SPACE for an emergency gas boost.' },
+  { id: 'full', day0: false, when: s => s.plant.soc > 0.96, text: 'Cavern full! Extra air gets vented, and wasted energy costs points.' },
+  { id: 'empty', day0: false, when: s => s.plant.soc < 0.12, text: 'Cavern nearly empty: without air you cannot generate!' },
+  { id: 'stab', day0: false, when: () => G.stab < 70, text: 'Stability falling: districts are going dark. Get back to the green!' },
+];
+const HINTS = [
+  'Tip: save air for the evening peak. The forecast shows the big deficits coming.',
+  'Tip: move the lever when the warning appears, not when the needle drops.',
+  'Tip: a gas boost costs points, but points are cheaper than a blackout.',
+  'Tip: hold SHIFT for fine control near the green band.',
+  'Tip: a full cavern cannot absorb surplus. Spend some air before a sunny midday.',
+  'Tip: Droop Controller and Synchronous Condenser make the needle much calmer.',
+];
+
+function setState(st) { G.state = st; G.stateT = 0; }
+function shake(v) { G.trauma = Math.min(1, G.trauma + v); }
+function flash(col, a) { G.flashCol = col; G.flashA = Math.max(G.flashA, a); }
+function toggleMute() { Snd.setMuted(!Snd.muted); if (!Snd.muted) fx.click(); }
+function clickedId() { for (const c of clicks) for (const b of UI.btns) if (c.x >= b.x && c.x <= b.x + b.w && c.y >= b.y && c.y <= b.y + b.h) return b.id; return null; }
+const confirmKey = () => pressed.has('Enter') || pressed.has('Space') || pressed.has('NumpadEnter');
+
+function startRun() {
+  fx.start();
+  G.up = {}; G.score = 0; G.shownScore = 0; G.stab = G.maxStab = 100; G.stabShown = 100;
+  G.dark = [false, false, false, false, false]; G.soc = 0.5; G.tips = {}; G.tip = null; G.newBest = false;
+  G.totals = { good: 0, perfect: 0, nailed: 0, events: 0, boosts: 0, shed: 0, days: 0 };
+  startDay(0);
+}
+function startDay(i) {
+  G.day = i; G.sim = createSim(i, G.up, { soc: G.soc }); stepSim(G.sim, STEP); G.sim.notes.length = 0;
+  G.mult = 1; G.syncT = 0; G.offT = 0; G.acc = 0; G.trace = []; G.needle = 0; G.needleV = 0; G.traceT = 0;
+  G.venting = false; G.curtailing = false; G.alarmT = 0;
+  for (let k = 0; k < 5; k++) G.dark[k] = G.stab < DIST_THR[k];
+  POPS.length = 0; G.tip = null; G.tipGap = 0.5;
+  setState('intro');
+}
+function toTitle() { setState('title'); G.dark = [false, false, false, false, false]; G.flick = [0, 0, 0, 0, 0]; G.tip = null; POPS.length = 0; fx.click(); }
+function pauseGame() { if (G.state !== 'play') return; G.dragLever = false; setState('pause'); fx.pause(); }
+function tryBoost() {
+  const s = G.sim, pl = s.plant;
+  if (pl.boostT > 0) return;
+  if (pl.boosts <= 0) { fx.empty(); popup('NO BOOSTS LEFT TODAY', 1110, 590, C.red, 14); return; }
+  triggerBoost(s);
+  G.score = Math.max(0, G.score - 250);
+  fx.boost(); shake(0.5); flash('#ffd27a', 0.22);
+  popup('GAS BOOST −250', 420, 300, C.amber, 16);
+}
+
+// --- title & attract mode ---------------------------------------------
+function newAttract(soc) { const s = createSim(1 + ((Math.random() * 5) | 0), {}, { soc }); s.events = s.events.filter(e => e.start > 6); return s; }
+function attractTick(dt) {
+  let s = G.attract;
+  const sdt = dt * 0.45;
+  botControl(s, sdt);
+  G.aacc += sdt;
+  while (G.aacc >= STEP) { G.aacc -= STEP; stepSim(s, STEP); }
+  s.notes.length = 0;
+  if (s.t >= DAY_LEN) { s = G.attract = newAttract(s.plant.soc); }
+  updateVisuals(s, dt);
+}
+function updateTitle(dt) {
+  attractTick(dt);
+  for (const b of BUBBLES) { b.y -= b.v * dt; b.x += Math.sin(G.time * b.f + b.p) * 0.3; if (b.y < -10) { b.y = H + 10; b.x = rnd(0, W); } }
+  const id = clickedId();
+  if (confirmKey() || id === 'start') startRun();
+  else if (pressed.has('KeyH') || id === 'howto') { setState('howto'); fx.click(); }
+  else if (id === 'sound') toggleMute();
+}
+function updateHowto(dt) {
+  attractTick(dt);
+  const id = clickedId();
+  if (pressed.has('Enter') || pressed.has('NumpadEnter') || id === 'start') startRun();
+  else if (pressed.has('Escape') || pressed.has('KeyH') || pressed.has('Backspace') || id === 'back') { setState('title'); fx.click(); }
+}
+function updateIntro(dt) {
+  updateVisuals(G.sim, dt);
+  const id = clickedId();
+  if (confirmKey() || id === 'go') { setState('play'); fx.click(); }
+  else if (pressed.has('Escape')) toTitle();
+}
+
+// --- the shift itself ------------------------------------------------------
+function updatePlay(dt) {
+  const s = G.sim, pl = s.plant;
+  if (pressed.has('KeyP') || pressed.has('Escape')) { pauseGame(); return; }
+  const fine = keys.ShiftLeft || keys.ShiftRight, upK = keys.KeyW || keys.ArrowUp, dnK = keys.KeyS || keys.ArrowDown;
+  const sp = (fine ? 0.3 : 1.25) * dt, prev = s.lever;
+  if (upK && !dnK) s.lever = Math.min(1, s.lever + sp);
+  if (dnK && !upK) s.lever = Math.max(-1, s.lever - sp);
+  if ((prev < 1 && s.lever >= 1) || (prev > -1 && s.lever <= -1)) { fx.limit(); G.leverFlash = 1; }
+  if (pressed.has('KeyX')) { s.lever = 0; fx.click(); }
+  if (pressed.has('Space')) tryBoost();
+  G.acc += dt;
+  while (G.acc >= STEP) {
+    G.acc -= STEP; stepSim(s, STEP); gameStep(STEP);
+    if (G.state !== 'play') { G.acc = 0; break; }
+  }
+  handleNotes(s);
+  if (G.state !== 'play') return;
+  updateDistricts();
+  updateTips(dt);
+  updateVisuals(s, dt);
+  G.traceT += dt;
+  while (G.traceT >= 1 / 30) { G.traceT -= 1 / 30; G.trace.push(s.df); }
+  if (G.trace.length > 240) G.trace.splice(0, G.trace.length - 240);
+  const fp = clamp((-s.df - 0.25) * 1.2, 0, 0.6);
+  for (let i = 0; i < 5; i++) G.flick[i] = fp > 0 && Math.random() < fp ? 1 : 0;
+  G.alarmT -= dt;
+  if (pl.limited === 'empty' && s.lever > 0.05 && G.alarmT <= 0) { G.alarmT = 1.3; fx.empty(); popup('CAVERN EMPTY', 652, 470, C.red, 15); }
+  if (pl.soc > 0.94) {
+    G.creakT -= dt;
+    if (G.creakT <= 0) { G.creakT = rnd(1.4, 3); fx.creak(); for (let i = 0; i < 6; i++) spark(652 + rnd(-40, 40), 520 + rnd(0, 40), [220, 200, 210], { vx: rnd(-10, 10), vy: rnd(0, 30), g: 120, L: 2, life: 1 }); }
+  }
+  if (pl.vent > 1 && !G.venting) { G.venting = true; popup('VENTING: CAVERN FULL', 700, 372, C.amber, 13); }
+  else if (pl.vent <= 1 && G.venting && s.t % 1 < dt) G.venting = false;
+  if (s.curtail > 25 && !G.curtailing) { G.curtailing = true; popup('WIND & SOLAR CURTAILED', 300, 300, C.teal, 13); }
+  else if (s.curtail < 1) G.curtailing = false;
+  if (s.t >= DAY_LEN) endDay();
+}
+function gameStep(dt) {
+  const s = G.sim, st = s.stats, a = Math.abs(s.df), pl = s.plant;
+  const zone = a <= 0.05 ? 3 : a <= 0.2 ? 2 : a <= 0.5 ? 1 : 0;
+  G.zone = zone;
+  if (zone >= 2) { st.good += dt; G.stab = Math.min(G.maxStab, G.stab + 2.8 * dt); }
+  else if (zone === 1) G.stab -= 3.0 * dt;
+  if (zone === 3) {
+    st.perfect += dt; G.score += 12 * G.mult * dt; G.offT = 0; G.syncT += dt;
+    if (G.syncT >= 2.5) {
+      G.syncT = 0;
+      if (G.mult < 8) { G.mult++; G.multPulse = 1; fx.chime(G.mult); popup(`SYNC ×${G.mult}`, 1070, 156, G.mult >= 6 ? C.gold : C.green, 20); }
+      else { G.score += 100; popup('+100 MAX SYNC', 1070, 156, C.gold, 14); }
+    }
+  } else if (zone === 2) { G.score += 5 * G.mult * dt; G.offT = 0; G.syncT = Math.max(0, G.syncT - dt * 0.5); }
+  else {
+    G.offT += dt; G.syncT = 0;
+    if (G.mult > 1 && (zone === 0 || G.offT > 0.7)) { G.mult = 1; fx.lost(); popup('SYNC LOST', 1070, 156, C.red, 16); }
+  }
+  if (zone === 0) G.stab -= (8 + 45 * (a - 0.5)) * dt;
+  if (pl.vent > 1) { st.vent += pl.vent * dt; G.score -= 0.05 * pl.vent * dt; }
+  if (s.curtail > 1) { st.curtail += s.curtail * dt; G.score -= 0.04 * s.curtail * dt; }
+  if (G.score < 0) G.score = 0;
+  st.minStab = Math.min(st.minStab, G.stab);
+  if (G.stab <= 0) { G.stab = 0; startBlackout(); }
+}
+function handleNotes(s) {
+  for (const n of s.notes) {
+    const e = n.e;
+    if (n.k === 'warn') fx.warn();
+    else if (n.k === 'start') {
+      switch (e.def.icon) {
+        case 'trip': fx.alarm(); fx.thud(1); shake(0.65); flash('#ff3040', 0.2); break;
+        case 'cutout': fx.thud(0.7); shake(0.45); if (s.d.special === 'storm' && nightness(s.h) > 0.3) lightning(); break;
+        case 'kettle': fx.kettle(); shake(0.18); break;
+        case 'cloud': case 'eclipse': fx.cloud(); break;
+        case 'wind': fx.gust(); shake(0.15); break;
+        case 'link': fx.thud(0.4); shake(0.25); break;
+        case 'sun': flash('#fff6c0', 0.12); fx.gust(); break;
+      }
+      if (e.type === 'fulltime') for (let i = 0; i < 4; i++) setTimeout(() => { if (G.state === 'play') firework(rnd(900, 1240), rnd(90, 200)); }, i * 450);
+    } else if (n.k === 'end') {
+      s.stats.events++;
+      let pts = 0, label = 'ROUGH RIDE', col = C.red;
+      if (e.maxDev <= 0.2) { pts = 600; label = 'NAILED IT'; col = C.green; s.stats.nailed++; fx.nailed(); }
+      else if (e.maxDev <= 0.5) { pts = 250; label = 'HELD'; col = C.amber; s.stats.held++; fx.held(); }
+      pts = Math.round(pts * (1 + G.day * 0.15));
+      G.score += pts; e.result = { label, pts, col };
+      if (pts) popup(`+${fmt(pts)}`, 1196, 152, col, 18);
+    }
+  }
+  s.notes.length = 0;
+}
+function updateDistricts() {
+  for (let i = 0; i < 5; i++) {
+    const thr = DIST_THR[i], cx = 872 + i * 80 + 40;
+    if (!G.dark[i] && G.stab < thr) {
+      G.dark[i] = true; fx.districtOff(); shake(0.35); G.sim.stats.shed++;
+      G.score = Math.max(0, G.score - 400);
+      for (let k = 0; k < 18; k++) spark(cx + rnd(-30, 30), rnd(220, 340), [255, 220, 140]);
+      popup('DISTRICT DOWN −400', cx, 214, C.red, 13);
+    } else if (G.dark[i] && G.stab > thr + 6) {
+      G.dark[i] = false; fx.districtOn(); popup('POWER RESTORED', cx, 214, C.green, 13);
+    }
+  }
+}
+function updateTips(dt) {
+  const s = G.sim;
+  if (G.tip) { G.tip.t += dt; if (G.tip.t > G.tip.dur) { G.tip = null; G.tipGap = 1.2; } return; }
+  if (G.tipGap > 0) { G.tipGap -= dt; return; }
+  for (const tp of TIPS) {
+    if (G.tips[tp.id] || (tp.day0 && G.day !== 0)) continue;
+    if (tp.when(s)) { G.tips[tp.id] = true; G.tip = { text: tp.text, t: 0, dur: 5.5 }; fx.tip(); break; }
+  }
+}
+function updateVisuals(s, dt) {
+  const night = nightness(s.h), pl = s.plant, cut = s.flags.cutout;
+  for (const t of TURBINES) {
+    const target = cut > 0.3 ? 0 : 0.5 + Math.min(1.1, s.windSpeed) * 4.4;
+    t.w += (target - t.w) * (1 - Math.exp(-dt * (cut > 0.3 ? 2.2 : 0.9)));
+    t.a += t.w * dt * (t.z < 1 ? 1.15 : 0.9);
+  }
+  for (const c of CLOUDS) { c.x += c.v * (0.4 + s.windSpeed) * dt; if (c.x > W + 180) { c.x = -180; c.y = rnd(55, 230); } }
+  G.plumeT += dt;
+  if (G.plumeT > 0.09) {
+    G.plumeT = 0;
+    for (let i = 0; i < s.d.towers; i++) {
+      if (s.flags.trip > 0.05 && i === s.d.towers - 1) continue;
+      const t = TOWERS[i];
+      puff(t.x + rnd(-5, 5), GROUND - 4 - t.h, { vx: rnd(4, 10) + s.windSpeed * 14, vy: rnd(-16, -9), r: rnd(4, 7), gr: rnd(5, 9), life: rnd(3, 4.5), c: night > 0.5 ? [150, 160, 185] : [245, 247, 250], a: night > 0.5 ? 0.14 : 0.3, drag: 0.15, L: 0 });
+    }
+  }
+  const gen = Math.max(0, pl.P) / pl.maxGen;
+  if (gen > 0.05 && Math.random() < gen * dt * 14) puff(563 + rnd(-3, 3), 262, { vx: rnd(2, 8) + s.windSpeed * 10, vy: rnd(-34, -20), r: 3, gr: 6, life: 2.2, c: s.up.thermal ? [255, 255, 255] : [150, 150, 160], a: s.up.thermal ? 0.18 : 0.3 });
+  if (pl.boostP > 5) {
+    for (let i = 0; i < 3; i++) spark(563 + rnd(-3, 3), 262, Math.random() < 0.5 ? [255, 190, 80] : [255, 110, 40], { vx: rnd(-20, 20), vy: rnd(-170, -90), g: -30, life: rnd(0.25, 0.5) });
+    if (Math.random() < 0.5) puff(563, 250, { vy: rnd(-40, -25), r: 5, gr: 10, life: 2, c: [60, 55, 55], a: 0.35 });
+  }
+  if (pl.vent > 1) for (let i = 0; i < 2; i++) puff(740 + rnd(-1, 1), 294, { vx: rnd(-8, 8), vy: rnd(-120, -80), r: 2, gr: 14, life: 0.8, c: [235, 245, 255], a: 0.45, drag: 1.2 });
+  if (s.flags.kettle > 0.2 && Math.random() < dt * 30 * s.flags.kettle) { const b = pick(CITY); if (!G.dark[b.d]) puff(b.x + rnd(2, b.w - 2), b.top - 2, { vy: rnd(-26, -14), r: 2, gr: 5, life: 1.6, c: [240, 244, 255], a: 0.35 }); }
+  if (s.flags.wind > 0.2 && Math.random() < dt * 40 * s.flags.wind) streak(rnd(-50, 500), rnd(80, 340), { vx: rnd(500, 800), life: rnd(0.4, 0.8), a: 0.35, len: rnd(30, 70) });
+  if (s.d.special === 'storm' && night > 0.2) {
+    const n = Math.floor(dt * 220 * night + Math.random());
+    for (let i = 0; i < n; i++) rainDrop(rnd(0, W + 120), rnd(-20, 60));
+    if (Math.random() < dt / 7) lightning();
+  }
+  if (G.bolt) { G.bolt.t -= dt; if (G.bolt.t <= 0) G.bolt = null; }
+  const n = cavCount(s.up), spd = 0.18 + pl.soc * 0.9 + Math.abs(pl.P) / 400;
+  for (let i = 0; i < n; i++) for (const d of CAVERNS[i].dots) {
+    d.vx += rnd(-1, 1) * dt * 3; d.vy += rnd(-1, 1) * dt * 3;
+    const m = Math.hypot(d.vx, d.vy); if (m > 1) { d.vx /= m; d.vy /= m; }
+    d.u += d.vx * dt * spd; d.v += d.vy * dt * spd;
+    const r2 = d.u * d.u + d.v * d.v; if (r2 > 1) { const r = Math.sqrt(r2); d.u /= r; d.v /= r; d.vx = -d.vx; d.vy = -d.vy; }
+  }
+  G.flowPh += dt * (pl.P < 0 ? 1 : -1) * (40 + 170 * Math.abs(pl.P) / 320);
+  G.wirePh += dt * (pl.P + pl.boostP >= 0 ? 1 : -1) * (0.5 + 1.6 * Math.abs(pl.P + pl.boostP) / 320);
+  updateParticles(dt);
+}
+
+// --- day end, upgrades, endings -------------------------------------------
+function endDay() {
+  const s = G.sim, st = s.stats, k = 1 + G.day * 0.2;
+  G.soc = s.plant.soc; s.t = DAY_LEN; s.h = 24;
+  const good = clamp(st.good / DAY_LEN, 0, 1), perf = clamp(st.perfect / DAY_LEN, 0, 1), waste = (st.vent + st.curtail) * 0.2667;
+  const rows = [
+    { label: 'Grid in band (±0.2 Hz)', val: `${Math.round(good * 100)}%`, pts: Math.round(good * 3000 * k) },
+    { label: 'Perfect sync (±0.05 Hz)', val: `${Math.round(perf * 100)}%`, pts: Math.round(perf * 2000 * k) },
+    { label: 'Events handled', val: `${st.nailed} nailed · ${st.held} held / ${st.events}`, pts: null },
+    { label: 'Clean air: no gas boost', val: st.boosts ? `${st.boosts} used` : 'YES', pts: st.boosts ? 0 : Math.round(1500 * k) },
+    { label: 'Zero waste', val: waste < 100 ? 'YES' : `${fmt(waste)} MWh lost`, pts: waste < 100 ? Math.round(1000 * k) : 0 },
+    { label: 'Air in reserve', val: `${Math.round(s.plant.soc * 100)}%`, pts: Math.round(s.plant.soc * 1200 * k) },
+  ];
+  const flavor = st.minStab > 85 ? 'Flawless. Nobody in Brinemoor noticed a thing.' : st.minStab > 45 ? 'A few wobbles, but the lights stayed on.' : 'That was close. Very, very close.';
+  G.dayEnd = { rows, i: 0, t: 0, total: rows.reduce((a, r) => a + (r.pts || 0), 0), k, flavor };
+  const T = G.totals; T.good += st.good; T.perfect += st.perfect; T.nailed += st.nailed; T.events += st.events; T.boosts += st.boosts; T.shed += st.shed; T.days++;
+  G.stab = Math.min(G.maxStab, G.stab + 25);
+  G.tip = null; POPS.length = 0; G.flick = [0, 0, 0, 0, 0];
+  setState('dayend'); fx.dayEnd();
+}
+function updateDayEnd(dt) {
+  const de = G.dayEnd; de.t += dt;
+  const reveal = () => { const r = de.rows[de.i++]; if (r.pts) G.score += r.pts; fx.tick(); };
+  while (de.i < de.rows.length && de.t > 0.6 + de.i * 0.42) reveal();
+  const id = clickedId();
+  if (confirmKey() || id === 'cont') {
+    if (de.i < de.rows.length) { while (de.i < de.rows.length) reveal(); }
+    else if (G.day >= 6) startVictory();
+    else { G.offer = shuffle(UPGRADES.filter(u => (G.up[u.id] || 0) < u.max)).slice(0, 3); setState('upgrade'); fx.click(); }
+  }
+  for (let i = 0; i < 5; i++) if (G.dark[i] && G.stab > DIST_THR[i] + 6) { G.dark[i] = false; fx.districtOn(); }
+  updateVisuals(G.sim, dt);
+}
+function updateUpgrade(dt) {
+  updateVisuals(G.sim, dt);
+  const id = clickedId();
+  let pickI = -1;
+  for (let i = 0; i < 3; i++) if (pressed.has('Digit' + (i + 1)) || pressed.has('Numpad' + (i + 1)) || id === 'u' + i) pickI = i;
+  const u = G.offer[pickI];
+  if (!u) return;
+  G.up[u.id] = (G.up[u.id] || 0) + 1;
+  if (u.id === 'hardening') { G.maxStab += 25; G.stab = G.maxStab; G.stabShown = G.stab; }
+  fx.upgrade(); flash('#3fe0d0', 0.15);
+  startDay(G.day + 1);
+}
+function saveBest(won) {
+  const b = G.best;
+  G.newBest = Math.round(G.score) > (b.score || 0);
+  G.best = { score: Math.max(b.score || 0, Math.round(G.score)), day: Math.max(b.day ?? -1, won ? 6 : G.day), won: !!(b.won || won) };
+  Store.set('caes_best', G.best);
+}
+function startBlackout() {
+  setState('blackout'); G.boT = 0; G.stab = 0;
+  G.goInfo = { day: G.day, time: clockStr(G.sim.h) }; G.goHint = pick(HINTS);
+  G.tip = null; G.dragLever = false;
+  fx.blackout(); shake(1); flash('#ff2030', 0.35);
+  G.totals.good += G.sim.stats.good; G.totals.nailed += G.sim.stats.nailed; G.totals.events += G.sim.stats.events;
+  G.totals.boosts += G.sim.stats.boosts; G.totals.shed += G.sim.stats.shed; G.totals.days += G.sim.t / DAY_LEN;
+  saveBest(false);
+}
+function updateBlackout(dt) {
+  G.boT += dt;
+  const s = G.sim;
+  s.df += (-2.2 - s.df) * (1 - Math.exp(-dt * 1.5));
+  s.plant.P *= Math.exp(-dt * 3); s.plant.boostP = 0; s.lever = 0;
+  const order = [4, 1, 3, 0, 2];
+  for (let k = 0; k < 5; k++) {
+    const d = order[k];
+    if (G.boT > 0.25 + k * 0.28 && !G.dark[d]) {
+      G.dark[d] = true; fx.districtOff(); shake(0.3);
+      const cx = 872 + d * 80 + 40; for (let j = 0; j < 14; j++) spark(cx + rnd(-30, 30), rnd(220, 340), [255, 220, 140]);
+    }
+  }
+  for (let i = 0; i < 5; i++) G.flick[i] = 0;
+  updateVisuals(s, dt);
+  if (G.boT > 3.2) setState('gameover');
+}
+function updateGameOver(dt) {
+  G.boT += dt; updateVisuals(G.sim, dt);
+  const id = clickedId();
+  if (confirmKey() || id === 'retry') startRun();
+  else if (pressed.has('Escape') || id === 'title') toTitle();
+}
+function startVictory() { setState('victory'); saveBest(true); fx.victory(); G.fwT = 0.3; }
+function updateVictory(dt) {
+  updateVisuals(G.sim, dt);
+  G.fwT -= dt;
+  if (G.fwT <= 0) { G.fwT = rnd(0.25, 0.7); firework(rnd(120, 1160), rnd(60, 240)); }
+  const id = clickedId();
+  if ((confirmKey() && G.stateT > 0.8) || id === 'retry') startRun();
+  else if (pressed.has('Escape') || id === 'title') toTitle();
+}
+
+// ------------------------------------------------------------------ input
+const keys = Object.create(null), pressed = new Set(), clicks = [], mouse = { x: -100, y: -100 };
+const BLOCK = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'PageUp', 'PageDown', 'Backspace']);
+window.addEventListener('keydown', e => {
+  if (BLOCK.has(e.code)) e.preventDefault();
+  if (!e.repeat) pressed.add(e.code);
+  keys[e.code] = true;
+  Snd.init();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; G.dragLever = false; pauseGame(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) pauseGame(); });
+function toLogical(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H }; }
+function overLever(x, y) { return x > LEV.x - 26 && x < LEV.x + 26 && y > LEV.top - 14 && y < LEV.bot + 14; }
+function leverFromMouse() { if (!G.sim) return; let v = clamp((LEV.mid - mouse.y) / (LEV.mid - LEV.top), -1, 1); if (Math.abs(v) < 0.03) v = 0; G.sim.lever = v; }
+cv.addEventListener('pointermove', e => { const p = toLogical(e); mouse.x = p.x; mouse.y = p.y; if (G.dragLever) leverFromMouse(); });
+cv.addEventListener('pointerdown', e => {
+  Snd.init(); cv.focus();
+  const p = toLogical(e); mouse.x = p.x; mouse.y = p.y;
+  if (G.state === 'play' && overLever(p.x, p.y)) { G.dragLever = true; try { cv.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ } leverFromMouse(); }
+  else clicks.push(p);
+});
+window.addEventListener('pointerup', () => { G.dragLever = false; });
+cv.addEventListener('pointerleave', () => { if (!G.dragLever) { mouse.x = -100; mouse.y = -100; } });
+cv.addEventListener('wheel', e => {
+  if (G.state !== 'play' || !G.sim) return;
+  e.preventDefault();
+  const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 300 : 1;
+  G.sim.lever = clamp(G.sim.lever - clamp(e.deltaY * unit * 0.0011, -0.08, 0.08) * (e.shiftKey ? 0.35 : 1), -1, 1);
+}, { passive: false });
+cv.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('resize', resize);
+
+// ------------------------------------------------------------------ main loop
+function updateFx(dt) {
+  G.trauma = Math.max(0, G.trauma - dt * 1.5);
+  G.flashA = Math.max(0, G.flashA - dt * 2.2);
+  G.multPulse = Math.max(0, G.multPulse - dt * 3);
+  G.leverFlash = Math.max(0, G.leverFlash - dt * 2);
+  G.shownScore += (G.score - G.shownScore) * (1 - Math.exp(-dt * 7));
+  if (Math.abs(G.score - G.shownScore) < 0.5) G.shownScore = G.score;
+  if (G.stabShown > G.stab) G.stabShown = Math.max(G.stab, G.stabShown - dt * 18); else G.stabShown = G.stab;
+  for (let i = POPS.length - 1; i >= 0; i--) { POPS[i].t += dt; if (POPS[i].t > POPS[i].life) POPS.splice(i, 1); }
+  const s = G.sim;
+  if (s && G.state !== 'title' && G.state !== 'howto') { G.needleV += ((s.df - G.needle) * 70 - G.needleV * 12) * dt; G.needle += G.needleV * dt; }
+}
+function updateAudio() {
+  const ttl = G.state === 'title' || G.state === 'howto', s = ttl ? G.attract : G.sim;
+  if (!s) return;
+  const pl = s.plant, live = G.state === 'play', dead = G.state === 'blackout' || G.state === 'gameover', amb = ttl ? 0.4 : live ? 1 : 0;
+  Snd.update({
+    df: s.df,
+    hum: dead ? 0 : ttl ? 0.02 : live ? 0.045 + Math.min(0.05, Math.abs(s.df) * 0.07) : 0.018,
+    comp: amb * Math.max(0, -pl.P) / pl.maxComp, gen: amb * Math.max(0, pl.P) / pl.maxGen, boost: amb * pl.boostP / 300,
+    wind: (dead ? 0.3 : live ? 1 : 0.7) * clamp(s.windSpeed, 0, 1.2), vent: live && pl.vent > 1,
+  });
+}
+function update(dt) {
+  G.time += dt; G.stateT += dt;
+  if (pressed.has('KeyM')) toggleMute();
+  switch (G.state) {
+    case 'title': updateTitle(dt); break;
+    case 'howto': updateHowto(dt); break;
+    case 'intro': updateIntro(dt); break;
+    case 'play': updatePlay(dt); break;
+    case 'pause': { const id = clickedId(); if (pressed.has('KeyP') || pressed.has('Escape') || id === 'resume') { setState('play'); fx.click(); } else if (pressed.has('KeyQ') || id === 'quit') toTitle(); break; }
+    case 'dayend': updateDayEnd(dt); break;
+    case 'upgrade': updateUpgrade(dt); break;
+    case 'blackout': updateBlackout(dt); break;
+    case 'gameover': updateGameOver(dt); break;
+    case 'victory': updateVictory(dt); break;
+  }
+  updateFx(dt);
+  updateAudio();
+}
+function render() {
+  ctx.setTransform(RS, 0, 0, RS, 0, 0);
+  ctx.fillStyle = '#03050a'; ctx.fillRect(0, 0, W, H);
+  UI.btns = []; UI.hoverNow = null;
+  const ttl = G.state === 'title' || G.state === 'howto', s = ttl ? G.attract : G.sim;
+  const sh = G.trauma * G.trauma * 13;
+  ctx.save();
+  if (sh > 0.2) ctx.translate(rnd(-sh, sh), rnd(-sh, sh));
+  drawWorld(s);
+  ctx.restore();
+  if (G.state === 'blackout') { ctx.fillStyle = `rgba(0,0,0,${Math.min(0.5, G.boT / 3 * 0.5)})`; ctx.fillRect(0, 0, W, H); }
+  ctx.drawImage(vignCache, 0, 0, W, H);
+  if (!ttl && G.state !== 'victory' && G.state !== 'gameover') drawHUD(s);
+  if (G.state === 'play') drawDanger(s);
+  switch (G.state) {
+    case 'title': drawTitleScreen(); break;
+    case 'howto': drawHowto(); break;
+    case 'intro': drawIntro(s); break;
+    case 'pause': drawPause(); break;
+    case 'dayend': drawDayEnd(s); break;
+    case 'upgrade': drawUpgrade(); break;
+    case 'gameover': drawGameOver(); break;
+    case 'victory': drawVictory(); break;
+  }
+  if (G.flashA > 0.01) { ctx.globalAlpha = G.flashA; ctx.fillStyle = G.flashCol; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1; }
+  if (UI.hoverNow && UI.hoverNow !== UI.hoverPrev) fx.hover();
+  UI.hoverPrev = UI.hoverNow;
+  const cur = UI.hoverNow || G.dragLever || (G.state === 'play' && overLever(mouse.x, mouse.y)) ? 'pointer' : 'default';
+  if (cv.style.cursor !== cur) cv.style.cursor = cur;
+}
+let lastT = performance.now();
+function loop(now) {
+  const dt = Math.min(0.1, Math.max(0, (now - lastT) / 1000)); lastT = now;
+  update(dt);
+  render();
+  pressed.clear(); clicks.length = 0;
+  requestAnimationFrame(loop);
+}
+
+// ------------------------------------------------------------------ boot
+G.attract = newAttract(0.6);
+G.attract.t = 18.4 * HOUR; G.attract.h = 18.4;
+G.attract.events = G.attract.events.filter(e => e.start > G.attract.t + 2);
+resize();
+cv.focus();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
